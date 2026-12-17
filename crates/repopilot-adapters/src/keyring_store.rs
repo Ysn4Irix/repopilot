@@ -120,9 +120,7 @@ impl CredentialBroker {
             return Ok(Some(secret.clone()));
         }
         match &self.persistent {
-            Some(store) => store
-                .read_secret(handle)
-                .map(|opt| opt.map(Zeroizing::new)),
+            Some(store) => store.read_secret(handle).map(|opt| opt.map(Zeroizing::new)),
             None => Ok(None),
         }
     }
@@ -162,6 +160,6 @@ mod tests {
         let broker = CredentialBroker::with_keyring(Arc::new(MemoryKeyring::new()));
         let stored = broker.store("conn-2", "pat_ok", false);
         assert!(matches!(stored, Ok(SecretPersistence::OsKeyring)));
-        assert!(broker.clear("conn-2").is_err() == false);
+        assert!(broker.clear("conn-2").is_ok());
     }
 }

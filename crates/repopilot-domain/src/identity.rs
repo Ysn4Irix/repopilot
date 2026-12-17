@@ -131,7 +131,10 @@ mod tests {
         assert!(parsed.is_some());
         if let Some(remote) = parsed {
             assert!(remote.has_embedded_credentials);
-            assert_eq!(remote.canonical_https_url(), "https://github.com/acme/api.git");
+            assert_eq!(
+                remote.canonical_https_url(),
+                "https://github.com/acme/api.git"
+            );
         }
     }
 

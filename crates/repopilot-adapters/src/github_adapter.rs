@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use repopilot_app::ports::PortError;
 use reqwest::header::{ACCEPT, AUTHORIZATION, ETAG, HeaderMap, IF_NONE_MATCH, LINK, USER_AGENT};
 use reqwest::{Client, StatusCode, redirect};
 use serde::Deserialize;
-use repopilot_app::ports::PortError;
 use url::Url;
 
 pub const GITHUB_API_BASE: &str = "https://api.github.com";
@@ -65,7 +65,10 @@ pub fn parse_next_link_header(value: &str) -> Option<String> {
             trimmed == "rel=\"next\"" || trimmed == "rel=next"
         });
         if is_next {
-            let cleaned = url_part.trim().trim_start_matches('<').trim_end_matches('>');
+            let cleaned = url_part
+                .trim()
+                .trim_start_matches('<')
+                .trim_end_matches('>');
             if !cleaned.is_empty() {
                 return Some(cleaned.to_owned());
             }
@@ -111,7 +114,10 @@ pub fn encode_ref_segment(name: &str) -> String {
 }
 
 /// Estimates REST calls needed to peel uncached annotated tags without re-fetching known SHAs.
-pub fn plan_annotated_tag_peels(refs: &[GitRefItem], cached_peels: &HashMap<String, String>) -> Vec<String> {
+pub fn plan_annotated_tag_peels(
+    refs: &[GitRefItem],
+    cached_peels: &HashMap<String, String>,
+) -> Vec<String> {
     refs.iter()
         .filter(|item| item.object.object_type == "tag")
         .filter(|item| !cached_peels.contains_key(&item.object.sha))
@@ -159,7 +165,9 @@ impl GitHubRestAdapter {
         let base = Url::parse(&self.base_url).map_err(|e| PortError::Network(e.to_string()))?;
         let target = Url::parse(target_url).map_err(|e| PortError::Network(e.to_string()))?;
         if !self.allow_insecure_loopback_for_tests && target.scheme() != "https" {
-            return Err(PortError::Rejected("refusing non-HTTPS GitHub API URL".to_owned()));
+            return Err(PortError::Rejected(
+                "refusing non-HTTPS GitHub API URL".to_owned(),
+            ));
         }
         if target.origin() != base.origin() {
             return Err(PortError::Rejected(format!(
@@ -207,7 +215,9 @@ impl GitHubRestAdapter {
             )));
         }
         if status == StatusCode::UNAUTHORIZED {
-            return Err(PortError::Rejected("authentication failed (401)".to_owned()));
+            return Err(PortError::Rejected(
+                "authentication failed (401)".to_owned(),
+            ));
         }
         if status == StatusCode::TOO_MANY_REQUESTS
             || (status == StatusCode::FORBIDDEN && rate.remaining == Some(0))
@@ -277,7 +287,10 @@ mod tests {
             },
         ];
         let cache = HashMap::from([("cached_sha".to_owned(), "commit_1".to_owned())]);
-        assert_eq!(plan_annotated_tag_peels(&refs, &cache), vec!["new_sha".to_owned()]);
+        assert_eq!(
+            plan_annotated_tag_peels(&refs, &cache),
+            vec!["new_sha".to_owned()]
+        );
     }
 
     #[tokio::test]
@@ -314,7 +327,11 @@ mod tests {
                     page1_body,
                 ),
                 (304, vec![], String::new()),
-                (302, vec![("Location", "https://evil.example/steal".to_owned())], String::new()),
+                (
+                    302,
+                    vec![("Location", "https://evil.example/steal".to_owned())],
+                    String::new(),
+                ),
                 (429, vec![("retry-after", "60".to_owned())], "{}".to_owned()),
             ];
             for (status, headers, body) in responses {
@@ -324,7 +341,7 @@ mod tests {
                 let mut buf = [0u8; 4096];
                 let _ = sock.read(&mut buf).await;
                 let mut raw = if status == 304 {
-                    format!("HTTP/1.1 304 Not Modified\r\nConnection: close\r\n")
+                    "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n".to_owned()
                 } else {
                     format!(
                         "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -346,12 +363,15 @@ mod tests {
             panic!("adapter failed");
         };
         let first = adapter.fetch_repos_page(None, "tok", None).await;
-        assert!(matches!(
-            first,
-            Ok(ConditionalFetch::Updated { ref next_link, ref etag, .. })
-                if next_link.as_deref() == Some(next_url.as_str())
-                && etag.as_deref() == Some("\"etag-1\"")
-        ), "first={first:?}");
+        assert!(
+            matches!(
+                first,
+                Ok(ConditionalFetch::Updated { ref next_link, ref etag, .. })
+                    if next_link.as_deref() == Some(next_url.as_str())
+                    && etag.as_deref() == Some("\"etag-1\"")
+            ),
+            "first={first:?}"
+        );
         let second = adapter
             .fetch_repos_page(None, "tok", Some("\"etag-1\""))
             .await;
@@ -361,7 +381,10 @@ mod tests {
         );
 
         let redirected = adapter.fetch_repos_page(None, "tok", None).await;
-        assert!(matches!(redirected, Err(PortError::Rejected(_))), "redirected={redirected:?}");
+        assert!(
+            matches!(redirected, Err(PortError::Rejected(_))),
+            "redirected={redirected:?}"
+        );
 
         let throttled = adapter.fetch_repos_page(None, "tok", None).await;
         assert!(matches!(throttled, Err(PortError::Network(msg)) if msg.contains("rate limited")));

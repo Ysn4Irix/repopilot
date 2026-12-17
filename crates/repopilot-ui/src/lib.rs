@@ -130,7 +130,11 @@ impl RepoPilotApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(s::PLATFORM_LABEL).small().color(t.muted));
                         if !self.status_note.is_empty() {
-                            ui.label(RichText::new(&self.status_note).small().color(t.accent_text));
+                            ui.label(
+                                RichText::new(&self.status_note)
+                                    .small()
+                                    .color(t.accent_text),
+                            );
                         }
                     });
                 });
@@ -175,9 +179,13 @@ impl RepoPilotApp {
                             .filter(|r| self.matches_filter(r, FilterKey::Ahead))
                             .count();
                         ui.label(
-                            RichText::new(format!("{} monitored · {} ready", self.rows.len(), ahead))
-                                .small()
-                                .color(t.muted),
+                            RichText::new(format!(
+                                "{} monitored · {} ready",
+                                self.rows.len(),
+                                ahead
+                            ))
+                            .small()
+                            .color(t.muted),
                         );
                     });
                 });
@@ -202,15 +210,17 @@ impl RepoPilotApp {
                     .filter(|r| self.matches_filter(r, key))
                     .count();
                 let active = self.filter == key;
-                let btn = egui::Button::new(
-                    RichText::new(format!("{label} ({n})"))
-                        .color(if active { t.accent_fg } else { t.ink }),
-                )
-                .fill(if active { t.accent } else { t.surface })
-                .stroke(Stroke::new(
-                    1.0,
-                    if active { t.accent } else { t.control_border },
-                ));
+                let btn =
+                    egui::Button::new(RichText::new(format!("{label} ({n})")).color(if active {
+                        t.accent_fg
+                    } else {
+                        t.ink
+                    }))
+                    .fill(if active { t.accent } else { t.surface })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if active { t.accent } else { t.control_border },
+                    ));
                 if ui.add(btn).clicked() {
                     self.filter = key;
                 }
@@ -225,11 +235,7 @@ impl RepoPilotApp {
                     .desired_width(240.0);
                 let resp = ui.add(edit);
                 resp.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::Role::TextInput,
-                        true,
-                        s::SEARCH_A11Y_LABEL,
-                    )
+                    egui::WidgetInfo::labeled(egui::Role::TextInput, true, s::SEARCH_A11Y_LABEL)
                 });
                 if self.focus_search_requested {
                     resp.request_focus();
@@ -501,12 +507,9 @@ impl RepoPilotApp {
                                 );
                                 ui.label(RichText::new(&row.path).monospace().color(t.muted));
                                 ui.label(
-                                    RichText::new(format!(
-                                        "{} -> {}",
-                                        row.branch, row.upstream
-                                    ))
-                                    .monospace()
-                                    .color(t.muted),
+                                    RichText::new(format!("{} -> {}", row.branch, row.upstream))
+                                        .monospace()
+                                        .color(t.muted),
                                 );
                             });
                             ui.label(RichText::new(&row.detail_note).color(t.muted));
@@ -651,7 +654,10 @@ impl RepoPilotApp {
             .show(ctx, |ui| {
                 ui.label(RichText::new(s::PUSH_DIALOG_SUBTITLE).color(t.muted));
                 ui.add_space(8.0);
-                ui.label(format!("{}: maintainer (fine-grained PAT)", s::PUSH_FIELD_ACCOUNT));
+                ui.label(format!(
+                    "{}: maintainer (fine-grained PAT)",
+                    s::PUSH_FIELD_ACCOUNT
+                ));
                 ui.label(
                     RichText::new(format!("{}: {}", s::PUSH_FIELD_DEST_URL, row.remote_url))
                         .monospace(),
@@ -659,14 +665,18 @@ impl RepoPilotApp {
                 ui.label(
                     RichText::new(format!(
                         "{}: {} -> {}",
-                        s::PUSH_FIELD_REF_UPDATE, row.branch, row.upstream
+                        s::PUSH_FIELD_REF_UPDATE,
+                        row.branch,
+                        row.upstream
                     ))
                     .monospace(),
                 );
                 ui.label(
                     RichText::new(format!(
                         "{}: {} -> {}",
-                        s::PUSH_FIELD_OID_CHANGE, row.old_oid, row.new_oid
+                        s::PUSH_FIELD_OID_CHANGE,
+                        row.old_oid,
+                        row.new_oid
                     ))
                     .monospace(),
                 );
@@ -717,11 +727,7 @@ impl RepoPilotApp {
                             .fill(t.disabled_bg);
                     let confirm_resp = ui.add_enabled(false, confirm_btn);
                     confirm_resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::Role::Button,
-                            false,
-                            &confirm_label,
-                        )
+                        egui::WidgetInfo::labeled(egui::Role::Button, false, &confirm_label)
                     });
                 });
             });

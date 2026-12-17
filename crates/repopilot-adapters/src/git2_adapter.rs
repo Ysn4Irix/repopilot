@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use git2::{
-    AutotagOption, Cred, FetchOptions, FetchPrune, Oid, PushOptions, RemoteCallbacks, Repository,
-    RepositoryState, StatusOptions,
+    AutotagOption, Cred, FetchOptions, FetchPrune, Oid, PushOptions, RemoteCallbacks,
+    RemoteRedirect, Repository, RepositoryState, StatusOptions,
 };
 use repopilot_app::ports::{PortError, TransportPushResult};
 use repopilot_domain::identity::{RemoteTransport, normalize_github_remote};
@@ -155,10 +155,7 @@ pub fn inspect_local_checkout(path: &Path) -> Result<LocalInspection, PortError>
         {
             counts.staged += 1;
         }
-        if st.is_wt_modified()
-            || st.is_wt_deleted()
-            || st.is_wt_renamed()
-            || st.is_wt_typechange()
+        if st.is_wt_modified() || st.is_wt_deleted() || st.is_wt_renamed() || st.is_wt_typechange()
         {
             counts.unstaged += 1;
         }
@@ -270,7 +267,9 @@ fn detect_pre_push_hook(repo: &Repository, cfg: &git2::Config) -> Option<PathBuf
         if custom_path.is_absolute() {
             custom_path
         } else {
-            repo.workdir().unwrap_or_else(|| repo.path()).join(custom_path)
+            repo.workdir()
+                .unwrap_or_else(|| repo.path())
+                .join(custom_path)
         }
     } else {
         // Common dir covers linked worktrees sharing hooks with the main repo.
@@ -361,8 +360,9 @@ pub fn push_single_branch_guarded(
         }
     };
 
+    type RefStatusSlot = Arc<Mutex<Option<(String, Option<String>)>>>;
     let negotiation_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let ref_status: Arc<Mutex<Option<(String, Option<String>)>>> = Arc::new(Mutex::new(None));
+    let ref_status: RefStatusSlot = Arc::new(Mutex::new(None));
     let expected_clone = expected.clone();
     let neg_err_cb = negotiation_error.clone();
     let status_cb = ref_status.clone();
@@ -405,7 +405,10 @@ pub fn push_single_branch_guarded(
     });
 
     let mut push_opts = PushOptions::new();
-    push_opts.remote_callbacks(callbacks);
+    // Reject server redirects so credentials and updates never leave the approved origin (SEC-03).
+    push_opts
+        .remote_callbacks(callbacks)
+        .follow_redirects(RemoteRedirect::None);
     // Explicit single non-forced refspec (never prefixed with '+').
     let refspec = format!("{}:{}", expected.src_refname, expected.dst_refname);
     match remote.push(&[refspec.as_str()], Some(&mut push_opts)) {
@@ -462,13 +465,18 @@ pub fn fetch_comparison_ref(
         {
             return Cred::userpass_plaintext("x-access-token", token);
         }
-        Err(git2::Error::from_str("credentials required for HTTPS fetch"))
+        Err(git2::Error::from_str(
+            "credentials required for HTTPS fetch",
+        ))
     });
 
     let mut opts = FetchOptions::new();
+    // Disable FETCH_HEAD writes, tag downloads, pruning, and redirects for read-only comparison fetches (GIT-03, SEC-03).
     opts.remote_callbacks(callbacks)
         .download_tags(AutotagOption::None)
-        .prune(FetchPrune::Off);
+        .prune(FetchPrune::Off)
+        .update_fetchhead(false)
+        .follow_redirects(RemoteRedirect::None);
 
     let tracking_ref = format!("refs/remotes/{tracking_remote_name}/{upstream_branch}");
     let refspec = format!("refs/heads/{upstream_branch}:{tracking_ref}");
@@ -493,10 +501,13 @@ pub fn snapshot_repo_invariants(path: &Path) -> Result<BTreeMap<String, String>,
         let r = reference.map_err(|e| PortError::Git(e.message().to_owned()))?;
         let name = r.name().unwrap_or_default();
         if name.starts_with("refs/heads/") || name.starts_with("refs/tags/") {
-            let val = r
-                .target()
-                .map(|o| o.to_string())
-                .unwrap_or_else(|| r.symbolic_target().ok().flatten().unwrap_or_default().to_owned());
+            let val = r.target().map(|o| o.to_string()).unwrap_or_else(|| {
+                r.symbolic_target()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+                    .to_owned()
+            });
             map.insert(format!("ref:{name}"), val);
         }
     }
@@ -510,7 +521,10 @@ pub fn snapshot_repo_invariants(path: &Path) -> Result<BTreeMap<String, String>,
                 let mut hasher = Sha256::new();
                 hasher.update(&bytes);
                 let digest = hex::encode(hasher.finalize());
-                map.insert(format!("wt:{}", entry.file_name().to_string_lossy()), digest);
+                map.insert(
+                    format!("wt:{}", entry.file_name().to_string_lossy()),
+                    digest,
+                );
             }
         }
     }
@@ -554,7 +568,13 @@ mod tests {
         (repo, oid)
     }
 
-    fn add_commit(repo: &Repository, workdir: &Path, filename: &str, content: &str, msg: &str) -> Oid {
+    fn add_commit(
+        repo: &Repository,
+        workdir: &Path,
+        filename: &str,
+        content: &str,
+        msg: &str,
+    ) -> Oid {
         assert!(fs::write(workdir.join(filename), content).is_ok());
         let Ok(mut index) = repo.index() else {
             panic!("index failed");
@@ -567,7 +587,10 @@ mod tests {
         let Ok(tree) = repo.find_tree(tree_id) else {
             panic!("find_tree failed");
         };
-        let Ok(head_oid) = repo.head().and_then(|h| h.target().ok_or_else(|| git2::Error::from_str("no head"))) else {
+        let Ok(head_oid) = repo
+            .head()
+            .and_then(|h| h.target().ok_or_else(|| git2::Error::from_str("no head")))
+        else {
             panic!("head failed");
         };
         let Ok(parent) = repo.find_commit(head_oid) else {
@@ -596,7 +619,13 @@ mod tests {
             panic!("tempdir failed");
         };
         let (repo, _) = init_repo_with_commit(tmp.path(), "README.md", "hello");
-        assert!(fs::write(tmp.path().join(".gitattributes"), "*.bin filter=lfs diff=lfs merge=lfs -text\n").is_ok());
+        assert!(
+            fs::write(
+                tmp.path().join(".gitattributes"),
+                "*.bin filter=lfs diff=lfs merge=lfs -text\n"
+            )
+            .is_ok()
+        );
         let hooks_dir = repo.commondir().join("hooks");
         assert!(fs::create_dir_all(&hooks_dir).is_ok());
         assert!(fs::write(hooks_dir.join("pre-push"), "#!/bin/sh\nexit 1\n").is_ok());
@@ -604,7 +633,10 @@ mod tests {
         if let Ok(mut cfg) = repo.config() {
             let _ = cfg.set_str("remote.origin.url", "https://github.com/acme/api.git");
             let _ = cfg.set_str("remote.origin.pushurl", "https://github.com/other/api.git");
-            let _ = cfg.set_str("url.https://mirror.example/.pushInsteadOf", "https://github.com/");
+            let _ = cfg.set_str(
+                "url.https://mirror.example/.pushInsteadOf",
+                "https://github.com/",
+            );
         }
 
         let Ok(pre) = inspect_push_preflight(tmp.path(), "main") else {
@@ -693,7 +725,9 @@ mod tests {
         let (remote_repo, base_oid) = init_repo_with_commit(remote_dir.path(), "file.txt", "v1");
         let _ = remote_repo.tag_lightweight(
             "v1.0.0",
-            &remote_repo.find_object(base_oid, None).unwrap_or_else(|_| panic!("obj")),
+            &remote_repo
+                .find_object(base_oid, None)
+                .unwrap_or_else(|_| panic!("obj")),
             false,
         );
         let remote_url = remote_dir.path().to_string_lossy().to_string();
@@ -702,18 +736,33 @@ mod tests {
         };
         assert!(fs::write(local_dir.path().join("dirty.txt"), "local-edit").is_ok());
 
-        let new_remote_oid = add_commit(&remote_repo, remote_dir.path(), "file.txt", "v2", "remote-advance");
+        let new_remote_oid = add_commit(
+            &remote_repo,
+            remote_dir.path(),
+            "file.txt",
+            "v2",
+            "remote-advance",
+        );
         let _ = remote_repo.tag_lightweight(
             "v2.0.0",
-            &remote_repo.find_object(new_remote_oid, None).unwrap_or_else(|_| panic!("obj2")),
+            &remote_repo
+                .find_object(new_remote_oid, None)
+                .unwrap_or_else(|_| panic!("obj2")),
             false,
         );
 
         let Ok(before) = snapshot_repo_invariants(local_dir.path()) else {
             panic!("before snapshot failed");
         };
+        let fetch_head_path = local_repo.path().join("FETCH_HEAD");
+        let fetch_head_before = fs::read(&fetch_head_path).ok();
         let fetched = fetch_comparison_ref(local_dir.path(), &remote_url, "main", "origin", None);
         assert_eq!(fetched.ok().flatten(), Some(new_remote_oid.to_string()));
+        assert_eq!(
+            fs::read(&fetch_head_path).ok(),
+            fetch_head_before,
+            "comparison fetch must not create or modify FETCH_HEAD"
+        );
         let Ok(after) = snapshot_repo_invariants(local_dir.path()) else {
             panic!("after snapshot failed");
         };
@@ -725,5 +774,93 @@ mod tests {
         };
         assert_eq!(status.working_tree.untracked, 1);
         assert_eq!(status.behind, 1);
+    }
+
+    #[test]
+    fn libgit2_rejects_cross_origin_redirect_without_following() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let Ok(target_listener) = TcpListener::bind("127.0.0.1:0") else {
+            panic!("target bind failed");
+        };
+        let Ok(target_addr) = target_listener.local_addr() else {
+            panic!("target addr failed");
+        };
+        let _ = target_listener.set_nonblocking(true);
+        let target_hit = Arc::new(AtomicBool::new(false));
+        let target_hit_thread = target_hit.clone();
+        let target_thread = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_millis(800);
+            while std::time::Instant::now() < deadline {
+                if let Ok((mut s, _)) = target_listener.accept() {
+                    target_hit_thread.store(true, Ordering::SeqCst);
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let Ok(redir_listener) = TcpListener::bind("127.0.0.1:0") else {
+            panic!("redir bind failed");
+        };
+        let Ok(redir_addr) = redir_listener.local_addr() else {
+            panic!("redir addr failed");
+        };
+        let _ = redir_listener.set_nonblocking(true);
+        let redir_hit = Arc::new(AtomicBool::new(false));
+        let redir_hit_thread = redir_hit.clone();
+        let redir_thread = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                if let Ok((mut s, _)) = redir_listener.accept() {
+                    redir_hit_thread.store(true, Ordering::SeqCst);
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf);
+                    // Use a different hostname (`localhost` vs `127.0.0.1`) because libgit2's
+                    // git_net_url_apply_redirect compares host without port.
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: https://localhost:{}/evil.git/info/refs?service=git-upload-pack\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        target_addr.port()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let Ok(tmp) = tempdir() else {
+            panic!("tempdir failed");
+        };
+        let _ = Repository::init(tmp.path());
+        let redir_url = format!("http://{redir_addr}/repo.git");
+        let res = fetch_comparison_ref(tmp.path(), &redir_url, "main", "origin", None);
+        let _ = redir_thread.join();
+        let _ = target_thread.join();
+
+        let Err(err) = res else {
+            panic!("expected redirect rejection, got {res:?}");
+        };
+        assert!(
+            !target_hit.load(Ordering::SeqCst),
+            "libgit2 must not contact redirect target when RemoteRedirect::None is set"
+        );
+        let got_redir_hit = redir_hit.load(Ordering::SeqCst);
+        let msg = err.to_string().to_ascii_lowercase();
+        assert!(
+            got_redir_hit,
+            "initial redirect server was never reached; err={msg}"
+        );
+        assert!(
+            msg.contains("redirect") || msg.contains("302"),
+            "expected redirect error after hitting 302 server, got: {msg}"
+        );
     }
 }

@@ -60,15 +60,11 @@ fn redact_url_userinfo(text: &mut String) {
         .map(|tok| {
             let trimmed = tok.trim_matches(|c: char| c == '"' || c == '\'' || c == ',' || c == ';');
             // Handle prefixes like `url=https://user:pw@host` by locating the scheme directly.
-            let candidate = trimmed
-                .find("://")
-                .and_then(|scheme_pos| {
-                    let prefix = &trimmed[..scheme_pos];
-                    let start = prefix
-                        .rfind(['=', '(', '['])
-                        .map_or(0, |idx| idx + 1);
-                    Some(&trimmed[start..])
-                });
+            let candidate = trimmed.find("://").map(|scheme_pos| {
+                let prefix = &trimmed[..scheme_pos];
+                let start = prefix.rfind(['=', '(', '[']).map_or(0, |idx| idx + 1);
+                &trimmed[start..]
+            });
             if let Some(raw_url) = candidate
                 && let Ok(mut parsed) = Url::parse(raw_url)
                 && (!parsed.username().is_empty() || parsed.password().is_some())

@@ -48,7 +48,11 @@ pub enum TransportPushResult {
 pub trait PushTransportPort: Send + Sync {
     fn inspect_live_state(&self, plan: &PushPlan) -> Result<PushPrecheckSnapshot, PortError>;
     fn execute_single_branch_push(&self, plan: &PushPlan) -> TransportPushResult;
-    fn read_remote_ref_oid(&self, destination_url: &str, destination_ref: &str) -> Result<Option<String>, PortError>;
+    fn read_remote_ref_oid(
+        &self,
+        destination_url: &str,
+        destination_ref: &str,
+    ) -> Result<Option<String>, PortError>;
 }
 
 pub trait OperationStorePort: Send + Sync {

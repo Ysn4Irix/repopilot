@@ -12,7 +12,10 @@ fn main() -> Result<()> {
     }
     if args.iter().any(|a| a == "--self-check") {
         let app = RepoPilotApp::new();
-        println!("repopilot self-check ok (theme=moss-console, preview_rows=500, ui_ready={})", !format!("{app:?}").is_empty());
+        println!(
+            "repopilot self-check ok (theme=moss-console, preview_rows=500, ui_ready={})",
+            !format!("{app:?}").is_empty()
+        );
         return Ok(());
     }
 

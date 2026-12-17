@@ -99,7 +99,10 @@ impl RedbStore {
             .open_table(OPERATIONS_TABLE)
             .map_err(|e| PortError::Storage(e.to_string()))?;
         let mut unresolved = Vec::new();
-        for entry in table.iter().map_err(|e| PortError::Storage(e.to_string()))? {
+        for entry in table
+            .iter()
+            .map_err(|e| PortError::Storage(e.to_string()))?
+        {
             let (_, val) = entry.map_err(|e| PortError::Storage(e.to_string()))?;
             let record: OperationRecord = serde_json::from_slice(val.value())
                 .map_err(|e| PortError::Storage(e.to_string()))?;
@@ -138,8 +141,7 @@ impl RedbStore {
 
 impl OperationStorePort for RedbStore {
     fn save_operation(&self, record: &OperationRecord) -> Result<(), PortError> {
-        let payload =
-            serde_json::to_vec(record).map_err(|e| PortError::Storage(e.to_string()))?;
+        let payload = serde_json::to_vec(record).map_err(|e| PortError::Storage(e.to_string()))?;
         let write_txn = self
             .db
             .begin_write()
@@ -223,7 +225,11 @@ mod tests {
                 observed_at: Utc::now(),
                 read: false,
             };
-            assert!(store.commit_snapshot_and_events("repo:1", b"{}", &[ev]).is_ok());
+            assert!(
+                store
+                    .commit_snapshot_and_events("repo:1", b"{}", &[ev])
+                    .is_ok()
+            );
 
             let op = OperationRecord {
                 operation_id: "op-crash".to_owned(),
@@ -264,10 +270,10 @@ mod tests {
         assert!(store.commit_snapshot_and_events("k", b"v1", &[]).is_ok());
 
         // Drop uncommitted write transaction to simulate interruption before commit.
-        if let Ok(txn) = store.db.begin_write() {
-            if let Ok(mut tbl) = txn.open_table(SNAPSHOTS_TABLE) {
-                let _ = tbl.insert("k", b"v2".as_slice());
-            }
+        if let Ok(txn) = store.db.begin_write()
+            && let Ok(mut tbl) = txn.open_table(SNAPSHOTS_TABLE)
+        {
+            let _ = tbl.insert("k", b"v2".as_slice());
         }
         assert_eq!(
             store.read_snapshot("k").ok().flatten().as_deref(),

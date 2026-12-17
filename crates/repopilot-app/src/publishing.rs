@@ -184,11 +184,7 @@ mod tests {
             }
             self.result.clone()
         }
-        fn read_remote_ref_oid(
-            &self,
-            _url: &str,
-            _ref: &str,
-        ) -> Result<Option<String>, PortError> {
+        fn read_remote_ref_oid(&self, _url: &str, _ref: &str) -> Result<Option<String>, PortError> {
             Ok(self.post_oid.clone())
         }
     }
@@ -254,7 +250,9 @@ mod tests {
         assert_eq!(sends.lock().map(|g| *g).unwrap_or(99), 1);
         assert_eq!(ops.lock().map(|g| g.len()).unwrap_or(0), 2);
         assert_eq!(
-            ops.lock().ok().and_then(|g| g.first().map(|r| r.phase.clone())),
+            ops.lock()
+                .ok()
+                .and_then(|g| g.first().map(|r| r.phase.clone())),
             Some(OperationPhase::InFlightPersisted)
         );
     }

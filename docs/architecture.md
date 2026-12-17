@@ -39,23 +39,36 @@ Our M0 bare-repo integration test (`guarded_push_cancels_on_stale_remote_and_suc
 **Decision:** Live publishing remains **disabled** in M0 (confirm button rendered disabled in `repopilot-ui`) until all remaining `PUSH-04`/`SEC-03` checks pass in M3:
 
 1. Live HTTPS push and per-ref rejection test against a disposable GitHub sandbox repository with a fine-grained PAT.
-2. Verified invalid-certificate rejection and cross-origin redirect rejection under `libgit2`'s Windows WinHTTP transport (not only `reqwest`).
-3. Explicit `FETCH_HEAD` file-delta test and policy decision for `GIT-03` comparison fetches.
+2. Verified invalid-certificate rejection under `libgit2`'s Windows WinHTTP transport (not only `reqwest`).
+3. **Mandatory redirect preflight (`reqwest` `Policy::none()`):** Source inspection of `libgit2 v1.9.8` revealed two upstream redirect limitations even when `RemoteRedirect::None` is explicitly set (both `FetchOptions` and `PushOptions` now set it, overriding the `RemoteRedirect::Initial` default):
+   - `src/util/net.c:1011-1019` (`git_net_url_apply_redirect`) checks only hostname (`git__strcasecmp(original->host, tmp.host)`), ignoring **port** and allowing same-host redirects (for example `github.com/a` to `github.com/b`).
+   - `src/libgit2/transports/winhttp.c:1223-1239` skips `git_net_url_apply_redirect` when a `302` `Location:` starts with `http://` and replays the original URL instead of returning a redirect error.
+   - Cross-hostname `https://` redirect rejection (`127.0.0.1` -> `localhost`) **is** verified by `libgit2_rejects_cross_origin_redirect_without_following`. Before M3 enables live publishing, preflight the target URL with `reqwest` (`Policy::none()`) to reject any `3xx` response (including same-host redirects).
 
 ## Option A SSH Comparison Fetches (ADR-006)
 
-- Local checkouts using SSH remotes are normalized for display matching (`normalize_github_remote`) and read-only comparison refs are fetched over the verified GitHub HTTPS URL using the connection credential (`fetch_comparison_ref`), with `AutotagOption::None` and `FetchPrune::Off`.
-- `comparison_fetch_preserves_local_tags_branches_and_worktree` verified via SHA-256 snapshot hashing that local branches, local tags, and working-tree files are unchanged during comparison fetches.
+- Local checkouts using SSH remotes are normalized for display matching (`normalize_github_remote`) and read-only comparison refs are fetched over the verified GitHub HTTPS URL using the connection credential (`fetch_comparison_ref`), with `AutotagOption::None`, `FetchPrune::Off`, `update_fetchhead(false)`, and `RemoteRedirect::None`.
+- `comparison_fetch_preserves_local_tags_branches_and_worktree` verified via SHA-256 snapshot hashing and exact byte comparison that local branches, local tags, working-tree files, and `.git/FETCH_HEAD` are unchanged during comparison fetches.
 - Publishing remains strictly HTTPS-only in v1.0.
 
 ## Portable Packaging & DLL Audit (ADR-007)
 
-Measured from `cargo build --release --locked` on `x86_64-pc-windows-gnu`:
+Measured from `cargo build --release --locked` on `x86_64-pc-windows-gnu` (after `RemoteRedirect::None` + `update_fetchhead(false)` hardening):
 
 - `target/release/repopilot-desktop.exe`: `32,818,654` bytes (~31.3 MB, default unstripped release profile).
-- `dist/repopilot-win64-m0.zip`: `10,617,781` bytes (~10.1 MB), SHA-256 `82F8FA0FEBD9D445F49CFE5542B1E5B4C268D9DCC2EA844A928327EA3A788DE1`.
+- `dist/repopilot-win64-m0.zip`: `10,617,846` bytes (~10.1 MB), SHA-256 `4D5455F4EE30D1B7202DC40E39DD22659D94995161E0C8CD8F29039DFB7A642E`.
 - `objdump -p` confirmed **only built-in Windows system DLLs** are imported (no `libgcc_s_seh-1.dll`, `libwinpthread-1.dll`, `libstdc++-6.dll`, OpenSSL DLLs, or VC++ redistributable). Includes `uiautomationcore.dll` (AccessKit for Windows Narrator) and `dwrite.dll` (system fonts via `egui_system_font_provider`, avoiding redistribution of proprietary Windows font files).
 - Clean-`PATH` smoke test (`PATH=C:\Windows\System32;C:\Windows`) exited `0` for both `--version` (`repopilot 0.1.0`) and `--self-check` (`repopilot self-check ok (theme=moss-console, preview_rows=500, ui_ready=true)`).
+
+### Live Runtime & Accessibility Spot-Check (`NFR-04`, `NFR-06`)
+
+Measured on Windows 11 x64 (`12` logical cores) running `target/release/repopilot-desktop.exe`:
+
+- **Idle CPU (6 s window):** `0.0469 s` (`0.065%` of total capacity), well below the `< 2%` `NFR-04` target.
+- **Working set RAM (`wgpu` default backend):** `308.5 MB` at t=0 s, `307.07 MB` at t=6 s (**exceeds** the `< 250 MB` `NFR-04` target; evaluate `eframe`'s `glow` OpenGL backend vs `wgpu` in M1/M4 to bring RAM under budget and shrink build time/binary size).
+- **Windows UI Automation (AccessKit) tree:** `149` descendants exposed cleanly (`Search repositories, paths, and branches`, filter buttons `All (500)`/`Ahead (1)`/etc., `Refresh (F5)`, all 8 column headers, row label `acme/api, branch main, 3 ahead, 0 behind`, dock tabs).
+- **UIA focus-order follow-up (M1):** `Panel::bottom` (`rp_context_dock`) precedes `CentralPanel` in the UIA tree because `egui` reserves bottom panel space before laying out the central table. Adjust panel ordering or AccessKit tree traversal in M1 so Narrator visits top bar -> filters -> table -> dock.
+- **Remaining manual checks:** Interactive Narrator speech pass (including Push modal confirmation name), 100%/150%/200% DPI visual check, and clean second-VM GUI launch (`M4`).
 
 ## Log Sanitization & Credential Storage (ADR-008)
 

@@ -50,20 +50,26 @@ pub const STATE_LOADING_BODY: &str = "Refreshing local checkout state and remote
 pub const STATE_OFFLINE_TITLE: &str = "Offline: GitHub could not be reached";
 pub const STATE_OFFLINE_BODY: &str = "Cached results are preserved without advancing baselines. Local checkout status stays available offline.";
 pub const STATE_NO_MATCH_TITLE: &str = "No matching results";
-pub const STATE_NO_MATCH_BODY: &str = "Adjust your search query or clear active filters to view all rows.";
+pub const STATE_NO_MATCH_BODY: &str =
+    "Adjust your search query or clear active filters to view all rows.";
 
 pub const PUSH_DIALOG_TITLE_PREFIX: &str = "Push review:";
-pub const PUSH_DIALOG_SUBTITLE: &str = "M0 preview confirmation. No network or Git push is executed from this validation shell.";
+pub const PUSH_DIALOG_SUBTITLE: &str =
+    "M0 preview confirmation. No network or Git push is executed from this validation shell.";
 pub const PUSH_FIELD_ACCOUNT: &str = "Account";
 pub const PUSH_FIELD_DEST_URL: &str = "Destination URL";
 pub const PUSH_FIELD_REF_UPDATE: &str = "Ref update";
 pub const PUSH_FIELD_OID_CHANGE: &str = "Expected remote -> proposed";
 pub const PUSH_OUTGOING_COMMITS: &str = "Outgoing commits";
-pub const PUSH_WARNING_MODIFIED: &str = "Warning: Modified working-tree files stay local and are excluded from this push.";
+pub const PUSH_WARNING_MODIFIED: &str =
+    "Warning: Modified working-tree files stay local and are excluded from this push.";
 
-pub const ACTIVITY_SUBTITLE: &str = "Snapshot-based commit and tag observations. Marking read never shifts the sync baseline.";
-pub const OPERATIONS_SUBTITLE: &str = "Persisted push intent, verified remote reads, and recovery state.";
-pub const SETTINGS_SUBTITLE: &str = "Appearance, connections, roots, monitoring cadence, and privacy.";
+pub const ACTIVITY_SUBTITLE: &str =
+    "Snapshot-based commit and tag observations. Marking read never shifts the sync baseline.";
+pub const OPERATIONS_SUBTITLE: &str =
+    "Persisted push intent, verified remote reads, and recovery state.";
+pub const SETTINGS_SUBTITLE: &str =
+    "Appearance, connections, roots, monitoring cadence, and privacy.";
 pub const SETTINGS_APPEARANCE: &str = "Appearance";
 pub const SETTINGS_SECURITY: &str = "Credentials and privacy";
 pub const SETTINGS_SECURITY_BODY: &str = "Fine-grained PATs live only in Windows Credential Manager via keyring. Telemetry is off by default. Cached metadata in redb is unencrypted and scoped to your OS account.";
