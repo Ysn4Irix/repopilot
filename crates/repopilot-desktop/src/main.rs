@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 use anyhow::Result;
 use eframe::egui;
+use repopilot_adapters::worker::{default_cache_path, spawn_local_worker};
 use repopilot_strings::WINDOW_TITLE;
 use repopilot_ui::RepoPilotApp;
 use repopilot_ui::theme::{ThemeMode, apply_theme};
@@ -11,9 +14,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if args.iter().any(|a| a == "--self-check") {
-        let app = RepoPilotApp::new();
+        let app = RepoPilotApp::detached();
         println!(
-            "repopilot self-check ok (theme=moss-console, preview_rows=500, ui_ready={})",
+            "repopilot self-check ok (theme=moss-console, renderer=glow, cache_path={}, ui_ready={})",
+            default_cache_path().display(),
             !format!("{app:?}").is_empty()
         );
         return Ok(());
@@ -33,7 +37,12 @@ fn main() -> Result<()> {
         Box::new(|cc| {
             apply_theme(&cc.egui_ctx, ThemeMode::Dark);
             apply_theme(&cc.egui_ctx, ThemeMode::Light);
-            Ok(Box::new(RepoPilotApp::new()))
+            let ctx_for_worker = cc.egui_ctx.clone();
+            let repaint = Arc::new(move || {
+                ctx_for_worker.request_repaint();
+            });
+            let (cmd_tx, evt_rx) = spawn_local_worker(default_cache_path(), repaint);
+            Ok(Box::new(RepoPilotApp::with_worker(cmd_tx, evt_rx)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("failed to start desktop window: {e}"))

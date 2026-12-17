@@ -2,7 +2,7 @@
 
 Local-first Windows 11 desktop dashboard for managing many GitHub repositories and local Git checkouts. Built in Rust with `eframe`/`egui`, `git2` (vendored `libgit2`), `octocrab`, `reqwest`, `tokio`, `redb`, `notify`, and `keyring`.
 
-> **Current status:** Milestone M0 (technical validation). Core publishing remains gated behind M0 transport verification (`docs/plans/repopilot-v1.md`).
+> **Current status:** Milestone M1 (local inventory, linked worktrees, file watcher, `GIT-01`/`GIT-02` graph comparison, persisted `redb` cache and preferences) implemented on `feature/m1-local-inventory`. GitHub remote monitoring arrives in M2; live publishing remains disabled behind the M3 transport gate (`docs/plans/repopilot-v1.md`).
 
 ## Requirements (for building from source)
 

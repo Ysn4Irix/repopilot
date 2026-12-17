@@ -76,8 +76,9 @@ Measured on Windows 11 x64 (`12` logical cores) running `target/release/repopilo
 
 **Decision:** Adopt `eframe`'s `glow` (OpenGL) backend as the default for v1.0 (`-73.7%` working set RAM, `~169 MB` headroom under the `< 250 MB` budget, `3.1x` faster clean release builds, identical `149`-node UIA tree). Note: OpenGL driver availability on minimal/virtual Windows VMs must be verified during M4 clean-VM testing.
 
-- **UIA focus-order follow-up (M1):** `Panel::bottom` (`rp_context_dock`) precedes `CentralPanel` in the UIA tree because `egui` reserves bottom panel space before laying out the central table. Adjust panel ordering or AccessKit tree traversal in M1 so Narrator visits top bar -> filters -> table -> dock.
-- **Remaining manual checks:** Interactive Narrator speech pass (including Push modal confirmation name), 100%/150%/200% DPI visual check, and clean second-VM GUI launch (`M4`).
+- **UIA focus-order follow-up (resolved in M1):** Moved the Context Dock inline after the table inside `CentralPanel` (no `Panel::bottom` before `CentralPanel`) so AccessKit/Narrator traverses Title -> Nav -> Filters/Search -> Table -> Context Dock.
+- **M1 runtime measurement (live `redb` + `notify` + `git2` worker wired):** `79.18 MB` working set RAM (t=0 s and t=6 s), `0.043%` idle CPU (6 s, 12 cores), `cache.redb` created cleanly under isolated `%LOCALAPPDATA%\RepoPilot\`, `26` clean UIA nodes on first-launch empty onboarding, `CLOSED_CLEAN: True`. Binary grew from `22.1 MB` (M0 UI shell, adapters dead-code-stripped) to `36.3 MB` (`dist/repopilot-win64-m1.zip`: `12,021,425` B, SHA-256 `D318B805D70AE5280FD33E19EF8128020D4C7A6D6C1D8B4186D1C64CEDEEED18`) now that `git2`, `redb`, and `notify` are actively linked.
+- **Remaining manual checks:** Interactive Narrator speech pass (including populated table rows and Push modal in M3), Windows junction-cycle fixture on elevated/Developer Mode Windows, 100%/150%/200% DPI visual check, and clean second-VM OpenGL GUI launch (`M4`).
 
 ## Log Sanitization & Credential Storage (ADR-008)
 

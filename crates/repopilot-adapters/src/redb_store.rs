@@ -2,8 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
-use repopilot_app::ports::{OperationStorePort, PortError};
+use repopilot_app::ports::{OperationStorePort, PortError, PreferencesStorePort};
 use repopilot_domain::activity::ActivityEvent;
+use repopilot_domain::checkout::{AppPreferences, CheckoutRecord};
 use repopilot_domain::push::{OperationPhase, OperationRecord};
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
@@ -12,8 +13,11 @@ const META_TABLE: TableDefinition<&str, u32> = TableDefinition::new("meta");
 const SNAPSHOTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("ref_snapshots");
 const EVENTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("activity_events");
 const OPERATIONS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("operations");
+const PREFERENCES_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("preferences");
+const CHECKOUTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("checkouts");
 
 const KEY_SCHEMA_VERSION: &str = "schema_version";
+const KEY_APP_PREFERENCES: &str = "app_preferences";
 
 #[derive(Debug)]
 pub struct RedbStore {
@@ -75,6 +79,12 @@ impl RedbStore {
                 .map_err(|e| PortError::Storage(e.to_string()))?;
             let _ = write_txn
                 .open_table(OPERATIONS_TABLE)
+                .map_err(|e| PortError::Storage(e.to_string()))?;
+            let _ = write_txn
+                .open_table(PREFERENCES_TABLE)
+                .map_err(|e| PortError::Storage(e.to_string()))?;
+            let _ = write_txn
+                .open_table(CHECKOUTS_TABLE)
                 .map_err(|e| PortError::Storage(e.to_string()))?;
         }
         write_txn
@@ -195,6 +205,96 @@ impl OperationStorePort for RedbStore {
     }
 }
 
+impl PreferencesStorePort for RedbStore {
+    fn load_preferences(&self) -> Result<AppPreferences, PortError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| PortError::Storage(e.to_string()))?;
+        let table = read_txn
+            .open_table(PREFERENCES_TABLE)
+            .map_err(|e| PortError::Storage(e.to_string()))?;
+        let Some(guard) = table
+            .get(KEY_APP_PREFERENCES)
+            .map_err(|e| PortError::Storage(e.to_string()))?
+        else {
+            return Ok(AppPreferences::default());
+        };
+        serde_json::from_slice(guard.value()).map_err(|e| PortError::Storage(e.to_string()))
+    }
+
+    fn save_preferences(&self, prefs: &AppPreferences) -> Result<(), PortError> {
+        let bytes = serde_json::to_vec(prefs).map_err(|e| PortError::Storage(e.to_string()))?;
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| PortError::Storage(e.to_string()))?;
+        {
+            let mut table = write_txn
+                .open_table(PREFERENCES_TABLE)
+                .map_err(|e| PortError::Storage(e.to_string()))?;
+            table
+                .insert(KEY_APP_PREFERENCES, bytes.as_slice())
+                .map_err(|e| PortError::Storage(e.to_string()))?;
+        }
+        write_txn
+            .commit()
+            .map_err(|e| PortError::Storage(e.to_string()))
+    }
+
+    fn load_checkouts(&self) -> Result<Vec<CheckoutRecord>, PortError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| PortError::Storage(e.to_string()))?;
+        let table = read_txn
+            .open_table(CHECKOUTS_TABLE)
+            .map_err(|e| PortError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for entry in table
+            .iter()
+            .map_err(|e| PortError::Storage(e.to_string()))?
+        {
+            let (_, val) = entry.map_err(|e| PortError::Storage(e.to_string()))?;
+            let record: CheckoutRecord = serde_json::from_slice(val.value())
+                .map_err(|e| PortError::Storage(e.to_string()))?;
+            out.push(record);
+        }
+        Ok(out)
+    }
+
+    fn save_checkouts(&self, checkouts: &[CheckoutRecord]) -> Result<(), PortError> {
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| PortError::Storage(e.to_string()))?;
+        {
+            // Clear and rewrite atomically inside one transaction so forgotten rows disappear cleanly.
+            let mut table = write_txn
+                .open_table(CHECKOUTS_TABLE)
+                .map_err(|e| PortError::Storage(e.to_string()))?;
+            let existing_keys: Vec<String> = table
+                .iter()
+                .map_err(|e| PortError::Storage(e.to_string()))?
+                .filter_map(|res| res.ok().map(|(k, _)| k.value().to_owned()))
+                .collect();
+            for key in existing_keys {
+                let _ = table.remove(key.as_str());
+            }
+            for row in checkouts {
+                let bytes =
+                    serde_json::to_vec(row).map_err(|e| PortError::Storage(e.to_string()))?;
+                table
+                    .insert(row.checkout_id.0.as_str(), bytes.as_slice())
+                    .map_err(|e| PortError::Storage(e.to_string()))?;
+            }
+        }
+        write_txn
+            .commit()
+            .map_err(|e| PortError::Storage(e.to_string()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
@@ -289,5 +389,89 @@ mod tests {
         let db_path = tmp.path().join("corrupt.redb");
         assert!(fs::write(&db_path, b"not a valid redb database file").is_ok());
         assert!(RedbStore::open(&db_path).is_err());
+    }
+
+    #[test]
+    fn persists_combined_filters_roots_and_checkouts_across_reopen() {
+        use repopilot_domain::checkout::{
+            CheckoutKind, CheckoutRecord, FilterPreferences, SortDir, SortKey,
+        };
+        use repopilot_domain::identity::SharedGitDirId;
+        use repopilot_domain::sync::{SyncState, WorkingTreeCounts};
+
+        let Ok(tmp) = tempdir() else {
+            panic!("tempdir failed");
+        };
+        let db_path = tmp.path().join("prefs.redb");
+        {
+            let Ok(store) = RedbStore::open(&db_path) else {
+                panic!("open failed");
+            };
+            let prefs = AppPreferences {
+                roots: vec![r"C:\dev".to_owned()],
+                filters: FilterPreferences {
+                    only_favorites: true,
+                    only_ahead: true,
+                    only_modified: true,
+                    ..FilterPreferences::default()
+                },
+                sort_key: SortKey::Ahead,
+                sort_dir: SortDir::Desc,
+                dark_theme: true,
+                favorite_ids: vec![r"c:\dev\api".to_owned()],
+                ..AppPreferences::default()
+            };
+            assert!(store.save_preferences(&prefs).is_ok());
+            let row = CheckoutRecord {
+                checkout_id: CheckoutId(r"c:\dev\api".to_owned()),
+                shared_git_dir_id: SharedGitDirId(r"c:\dev\api\.git".to_owned()),
+                kind: CheckoutKind::WorkingTree,
+                owner: "acme".to_owned(),
+                repo_name: "api".to_owned(),
+                canonical_path: r"C:\dev\api".to_owned(),
+                git_dir_path: r"C:\dev\api\.git".to_owned(),
+                remote_slug: Some("github.com/acme/api".to_owned()),
+                remote_url: Some("https://github.com/acme/api.git".to_owned()),
+                remote_transport: None,
+                head_branch: Some("main".to_owned()),
+                head_oid: Some("abc".to_owned()),
+                latest_commit_subject: Some("init".to_owned()),
+                latest_commit_time: None,
+                upstream_ref: Some("refs/remotes/origin/main".to_owned()),
+                upstream_oid: Some("def".to_owned()),
+                active_operation: None,
+                working_tree: WorkingTreeCounts {
+                    unstaged: 1,
+                    ..WorkingTreeCounts::default()
+                },
+                sync_state: SyncState::Ahead { ahead: 2 },
+                is_shallow: false,
+                is_missing: false,
+                is_favorite: true,
+                is_hidden: false,
+                last_inspected_at: Utc::now(),
+                unsupported_reason: None,
+            };
+            assert!(store.save_checkouts(&[row]).is_ok());
+        }
+
+        let Ok(reopened) = RedbStore::open(&db_path) else {
+            panic!("reopen failed");
+        };
+        let Ok(prefs) = reopened.load_preferences() else {
+            panic!("load_preferences failed");
+        };
+        assert_eq!(prefs.roots, vec![r"C:\dev".to_owned()]);
+        assert!(
+            prefs.filters.only_favorites && prefs.filters.only_ahead && prefs.filters.only_modified
+        );
+        assert_eq!(prefs.sort_key, SortKey::Ahead);
+        assert_eq!(prefs.sort_dir, SortDir::Desc);
+        assert!(prefs.dark_theme);
+        let Ok(rows) = reopened.load_checkouts() else {
+            panic!("load_checkouts failed");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].repo_name, "api");
     }
 }

@@ -1,5 +1,9 @@
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+
 use chrono::{DateTime, Utc};
 use repopilot_domain::activity::ActivityEvent;
+use repopilot_domain::checkout::{AppPreferences, ChangedFile, CheckoutRecord, ScanResult};
 use repopilot_domain::push::{OperationRecord, PushPlan};
 use thiserror::Error;
 
@@ -63,4 +67,22 @@ pub trait OperationStorePort: Send + Sync {
         snapshot_bytes: &[u8],
         events: &[ActivityEvent],
     ) -> Result<(), PortError>;
+}
+
+pub trait LocalScannerPort: Send + Sync {
+    fn scan_roots(
+        &self,
+        roots: &[String],
+        exclusions: &[String],
+        cancel: &AtomicBool,
+    ) -> ScanResult;
+    fn inspect_checkout(&self, path: &Path) -> Result<CheckoutRecord, PortError>;
+    fn list_changed_files(&self, path: &Path) -> Result<Vec<ChangedFile>, PortError>;
+}
+
+pub trait PreferencesStorePort: Send + Sync {
+    fn load_preferences(&self) -> Result<AppPreferences, PortError>;
+    fn save_preferences(&self, prefs: &AppPreferences) -> Result<(), PortError>;
+    fn load_checkouts(&self) -> Result<Vec<CheckoutRecord>, PortError>;
+    fn save_checkouts(&self, checkouts: &[CheckoutRecord]) -> Result<(), PortError>;
 }
