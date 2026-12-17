@@ -53,20 +53,29 @@ Our M0 bare-repo integration test (`guarded_push_cancels_on_stale_remote_and_suc
 
 ## Portable Packaging & DLL Audit (ADR-007)
 
-Measured from `cargo build --release --locked` on `x86_64-pc-windows-gnu` (after `RemoteRedirect::None` + `update_fetchhead(false)` hardening):
+Measured from `cargo build --release --locked` on `x86_64-pc-windows-gnu` (after switching `eframe` from `wgpu` to `glow` and enabling `RemoteRedirect::None` + `update_fetchhead(false)`):
 
-- `target/release/repopilot-desktop.exe`: `32,818,654` bytes (~31.3 MB, default unstripped release profile).
-- `dist/repopilot-win64-m0.zip`: `10,617,846` bytes (~10.1 MB), SHA-256 `4D5455F4EE30D1B7202DC40E39DD22659D94995161E0C8CD8F29039DFB7A642E`.
-- `objdump -p` confirmed **only built-in Windows system DLLs** are imported (no `libgcc_s_seh-1.dll`, `libwinpthread-1.dll`, `libstdc++-6.dll`, OpenSSL DLLs, or VC++ redistributable). Includes `uiautomationcore.dll` (AccessKit for Windows Narrator) and `dwrite.dll` (system fonts via `egui_system_font_provider`, avoiding redistribution of proprietary Windows font files).
+- `target/release/repopilot-desktop.exe`: `22,128,801` bytes (~21.1 MB, default unstripped release profile).
+- `dist/repopilot-win64-m0.zip`: `7,256,451` bytes (~6.9 MB), SHA-256 `F6CC2987F2A7C7259C74DF9C7532D8A90725A99028277A1511D6C685AEA5FC76`.
+- `objdump -p` confirmed **only built-in Windows system DLLs** are imported (no `libgcc_s_seh-1.dll`, `libwinpthread-1.dll`, `libstdc++-6.dll`, OpenSSL DLLs, or VC++ redistributable). Includes `OPENGL32.dll`, `uiautomationcore.dll` (AccessKit for Windows Narrator), and `dwrite.dll` (system fonts via `egui_system_font_provider`, avoiding redistribution of proprietary Windows font files).
 - Clean-`PATH` smoke test (`PATH=C:\Windows\System32;C:\Windows`) exited `0` for both `--version` (`repopilot 0.1.0`) and `--self-check` (`repopilot self-check ok (theme=moss-console, preview_rows=500, ui_ready=true)`).
 
-### Live Runtime & Accessibility Spot-Check (`NFR-04`, `NFR-06`)
+### Renderer Backend Benchmark: `wgpu` vs `glow` (`NFR-04`, `NFR-06`)
 
-Measured on Windows 11 x64 (`12` logical cores) running `target/release/repopilot-desktop.exe`:
+Measured on Windows 11 x64 (`12` logical cores) running `target/release/repopilot-desktop.exe` with the identical 500-row Moss Console UI shell:
 
-- **Idle CPU (6 s window):** `0.0469 s` (`0.065%` of total capacity), well below the `< 2%` `NFR-04` target.
-- **Working set RAM (`wgpu` default backend):** `308.5 MB` at t=0 s, `307.07 MB` at t=6 s (**exceeds** the `< 250 MB` `NFR-04` target; evaluate `eframe`'s `glow` OpenGL backend vs `wgpu` in M1/M4 to bring RAM under budget and shrink build time/binary size).
-- **Windows UI Automation (AccessKit) tree:** `149` descendants exposed cleanly (`Search repositories, paths, and branches`, filter buttons `All (500)`/`Ahead (1)`/etc., `Refresh (F5)`, all 8 column headers, row label `acme/api, branch main, 3 ahead, 0 behind`, dock tabs).
+| Metric | `wgpu` (default) | `glow` (selected) | Target |
+| --- | ---: | ---: | --- |
+| Working set RAM (t=0 s) | `308.50 MB` | `80.68 MB` | `< 250 MB` |
+| Working set RAM (t=6 s) | `307.07 MB` | `80.68 MB` | `< 250 MB` |
+| Idle CPU (6 s, 12 cores) | `0.065%` | `0.022%` | `< 2%` |
+| Release `.exe` size | `32,818,654` B (~31.3 MB) | `22,128,801` B (~21.1 MB) | Smaller portable |
+| Portable `.zip` size | `10,617,846` B (~10.1 MB) | `7,256,451` B (~6.9 MB) | Smaller portable |
+| Cold release build time | `8m 30s` | `2m 46s` | Faster CI |
+| UIA descendants | `149` | `149` | AccessKit parity |
+
+**Decision:** Adopt `eframe`'s `glow` (OpenGL) backend as the default for v1.0 (`-73.7%` working set RAM, `~169 MB` headroom under the `< 250 MB` budget, `3.1x` faster clean release builds, identical `149`-node UIA tree). Note: OpenGL driver availability on minimal/virtual Windows VMs must be verified during M4 clean-VM testing.
+
 - **UIA focus-order follow-up (M1):** `Panel::bottom` (`rp_context_dock`) precedes `CentralPanel` in the UIA tree because `egui` reserves bottom panel space before laying out the central table. Adjust panel ordering or AccessKit tree traversal in M1 so Narrator visits top bar -> filters -> table -> dock.
 - **Remaining manual checks:** Interactive Narrator speech pass (including Push modal confirmation name), 100%/150%/200% DPI visual check, and clean second-VM GUI launch (`M4`).
 
