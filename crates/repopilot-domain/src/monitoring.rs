@@ -17,6 +17,8 @@ pub struct ConnectionRecord {
     pub persistence_label: String,
     pub last_validated_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub allow_push: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -22,6 +22,9 @@ use repopilot_domain::identity::RepoIdentity;
 use repopilot_domain::monitoring::{
     ConnectionRecord, GitHubRepoRecord, SourceSyncState, find_remote_match,
 };
+use repopilot_domain::push::{
+    OperationPhase, OperationRecord, PushFileDiff, PushOutcome, PushReviewPreview,
+};
 use repopilot_domain::sync::SyncState;
 use repopilot_strings as s;
 use state::{
@@ -30,6 +33,15 @@ use state::{
     format_remote_status, format_sync_state, format_working_tree, short_oid,
 };
 use theme::{MossTokens, ThemeMode, apply_theme};
+
+const PUSH_COMMITS_PER_PAGE: usize = 10;
+
+#[derive(Debug, Clone)]
+struct PushBlockedDialog {
+    reasons: Vec<String>,
+    github_url: Option<String>,
+    folder_path: String,
+}
 
 #[derive(Debug)]
 pub struct RepoPilotApp {
@@ -43,6 +55,7 @@ pub struct RepoPilotApp {
     github_repos: Vec<GitHubRepoRecord>,
     activity_events: Vec<ActivityEvent>,
     sync_states: Vec<SourceSyncState>,
+    operations: Vec<OperationRecord>,
     offline: bool,
     background_paused: bool,
     rate_remaining: Option<u32>,
@@ -60,7 +73,14 @@ pub struct RepoPilotApp {
     owner_scope_input: String,
     token_input: String,
     allow_session_fallback: bool,
+    allow_push_on_connect: bool,
     confirm_clear_data: bool,
+    active_push_preview: Option<PushReviewPreview>,
+    push_preview_just_opened: bool,
+    push_commit_page: usize,
+    loaded_push_diff: Option<(String, PushFileDiff)>,
+    push_blocked_dialog: Option<PushBlockedDialog>,
+    push_in_flight_preview_id: Option<String>,
     activity_filter: ActivityKindFilter,
     activity_unread_only: bool,
     activity_search: String,
@@ -106,6 +126,7 @@ impl RepoPilotApp {
             github_repos: Vec::new(),
             activity_events: Vec::new(),
             sync_states: Vec::new(),
+            operations: Vec::new(),
             offline: false,
             background_paused: false,
             rate_remaining: None,
@@ -123,7 +144,14 @@ impl RepoPilotApp {
             owner_scope_input: String::new(),
             token_input: String::new(),
             allow_session_fallback: false,
+            allow_push_on_connect: false,
             confirm_clear_data: false,
+            active_push_preview: None,
+            push_preview_just_opened: false,
+            push_commit_page: 0,
+            loaded_push_diff: None,
+            push_blocked_dialog: None,
+            push_in_flight_preview_id: None,
             activity_filter: ActivityKindFilter::All,
             activity_unread_only: false,
             activity_search: String::new(),
@@ -163,6 +191,7 @@ impl RepoPilotApp {
                     github_repos,
                     activity_events,
                     sync_states,
+                    operations,
                     offline,
                     background_paused,
                 } => {
@@ -181,6 +210,7 @@ impl RepoPilotApp {
                     self.github_repos = github_repos;
                     self.activity_events = activity_events;
                     self.sync_states = sync_states;
+                    self.operations = operations;
                     self.offline = offline;
                     self.background_paused = background_paused;
                     self.ensure_selection();
@@ -279,6 +309,80 @@ impl RepoPilotApp {
                     self.checkouts = checkouts;
                     self.ensure_selection();
                 }
+                AppEvent::PushPreviewReady { preview } => {
+                    self.push_blocked_dialog = None;
+                    self.push_in_flight_preview_id = None;
+                    self.push_commit_page = 0;
+                    self.loaded_push_diff = None;
+                    self.push_preview_just_opened = true;
+                    self.active_push_preview = Some(preview);
+                }
+                AppEvent::PushBlocked {
+                    reasons,
+                    github_url,
+                    folder_path,
+                    ..
+                } => {
+                    self.push_in_flight_preview_id = None;
+                    self.push_blocked_dialog = Some(PushBlockedDialog {
+                        reasons,
+                        github_url,
+                        folder_path,
+                    });
+                }
+                AppEvent::PushFileDiffLoaded { preview_id, diff } => {
+                    if self
+                        .active_push_preview
+                        .as_ref()
+                        .is_some_and(|p| p.plan.preview_id == preview_id)
+                    {
+                        self.loaded_push_diff = Some((preview_id, diff));
+                    }
+                }
+                AppEvent::PushCompleted {
+                    preview_id,
+                    outcome,
+                    ..
+                } => {
+                    if self
+                        .active_push_preview
+                        .as_ref()
+                        .is_some_and(|p| p.plan.preview_id == preview_id)
+                    {
+                        self.active_push_preview = None;
+                        self.loaded_push_diff = None;
+                    }
+                    if self.push_in_flight_preview_id.as_deref() == Some(preview_id.as_str()) {
+                        self.push_in_flight_preview_id = None;
+                    }
+                    match outcome {
+                        PushOutcome::Verified { verified_oid } => {
+                            self.status_note = format!(
+                                "{}: {}",
+                                s::OP_STATE_VERIFIED,
+                                short_oid(Some(&verified_oid))
+                            );
+                        }
+                        PushOutcome::Canceled => {
+                            self.status_note = s::OP_STATE_CANCELED.to_owned();
+                        }
+                        PushOutcome::Rejected { sanitized_reason } => {
+                            self.last_error = Some(sanitized_reason);
+                            self.screen = Screen::Operations;
+                        }
+                        PushOutcome::ChangedSinceReview { reason } => {
+                            self.last_error = Some(reason);
+                            self.screen = Screen::Operations;
+                        }
+                        PushOutcome::OutcomeUnknown { reason } => {
+                            self.last_error = Some(reason);
+                            self.screen = Screen::Operations;
+                        }
+                    }
+                }
+                AppEvent::OperationsUpdated { operations } => {
+                    self.operations = operations;
+                }
                 AppEvent::DataCleared => {
                     self.prefs = AppPreferences::default();
                     self.exclusions_input = self.prefs.exclusions.join(", ");
@@ -296,6 +400,10 @@ impl RepoPilotApp {
                     self.selection = None;
                     self.loaded_changes_for = None;
                     self.loaded_changes.clear();
+                    self.active_push_preview = None;
+                    self.loaded_push_diff = None;
+                    self.push_blocked_dialog = None;
+                    self.push_in_flight_preview_id = None;
                     self.confirm_clear_data = false;
                     self.last_error = None;
                 }
@@ -343,6 +451,21 @@ impl RepoPilotApp {
             if !self.connections.is_empty() && !self.offline {
                 self.send(AppCommand::RefreshGitHubAll);
             }
+        }
+        if self.active_push_preview.is_some()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+            && let Some(preview) = self.active_push_preview.take()
+        {
+            self.loaded_push_diff = None;
+            self.push_in_flight_preview_id = None;
+            self.send(AppCommand::CancelPush {
+                preview_id: preview.plan.preview_id,
+            });
+        }
+        if self.push_blocked_dialog.is_some()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.push_blocked_dialog = None;
         }
         if self.relocate_target_id.is_some()
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
@@ -490,6 +613,7 @@ impl RepoPilotApp {
             raw_token,
             owner_scope,
             self.allow_session_fallback,
+            self.allow_push_on_connect,
         ));
     }
 
@@ -1321,8 +1445,18 @@ impl RepoPilotApp {
                 ui.label(RichText::new(s::STATE_MISSING_NOTE).small().color(t.error));
             }
             ui.horizontal_wrapped(|ui| {
-                if !row.is_missing && ui.button(s::BTN_OPEN_FOLDER).clicked() {
-                    self.open_folder_in_explorer(&row.canonical_path);
+                if !row.is_missing {
+                    let review_btn =
+                        egui::Button::new(RichText::new(s::BTN_REVIEW_PUSH).color(t.accent_fg))
+                            .fill(t.accent);
+                    if ui.add(review_btn).clicked() {
+                        self.send(AppCommand::PreparePush {
+                            checkout_id: row.checkout_id.0.clone(),
+                        });
+                    }
+                    if ui.button(s::BTN_OPEN_FOLDER).clicked() {
+                        self.open_folder_in_explorer(&row.canonical_path);
+                    }
                 }
                 let fav_btn = if row.is_favorite {
                     s::BTN_UNFAVORITE
@@ -1716,6 +1850,10 @@ impl RepoPilotApp {
                 &mut self.allow_session_fallback,
                 s::SETTINGS_SESSION_FALLBACK,
             );
+            ui.checkbox(
+                &mut self.allow_push_on_connect,
+                s::SETTINGS_ALLOW_PUSH_CHECKBOX,
+            );
             ui.label(
                 RichText::new(s::SETTINGS_DISCONNECT_NOTE)
                     .small()
@@ -1727,6 +1865,7 @@ impl RepoPilotApp {
                 ui.label(RichText::new(s::SETTINGS_NO_CONNECTIONS).color(t.muted));
             } else {
                 let mut disconnect_id: Option<String> = None;
+                let mut toggle_push: Option<(String, bool)> = None;
                 let now = Utc::now();
                 for conn in &self.connections {
                     Frame::new()
@@ -1747,10 +1886,23 @@ impl RepoPilotApp {
                                         .small()
                                         .color(t.muted),
                                 );
+                                let push_lbl = if conn.allow_push {
+                                    s::SETTINGS_CONN_PUSH_ENABLED
+                                } else {
+                                    s::SETTINGS_CONN_READ_ONLY
+                                };
+                                ui.label(RichText::new(push_lbl).small().color(t.muted));
                                 if let Some(ts) = conn.last_validated_at {
                                     ui.label(
                                         RichText::new(format_age(now, ts)).small().color(t.muted),
                                     );
+                                }
+                                let mut next_push = conn.allow_push;
+                                if ui
+                                    .checkbox(&mut next_push, s::SETTINGS_ALLOW_PUSH_CHECKBOX)
+                                    .changed()
+                                {
+                                    toggle_push = Some((conn.connection_id.clone(), next_push));
                                 }
                                 if ui.button(s::BTN_DISCONNECT).clicked() {
                                     disconnect_id = Some(conn.connection_id.clone());
@@ -1761,6 +1913,12 @@ impl RepoPilotApp {
                             }
                         });
                     ui.add_space(4.0);
+                }
+                if let Some((connection_id, allow_push)) = toggle_push {
+                    self.send(AppCommand::SetConnectionPushEnabled {
+                        connection_id,
+                        allow_push,
+                    });
                 }
                 if let Some(connection_id) = disconnect_id {
                     self.send(AppCommand::DisconnectConnection { connection_id });
@@ -1990,6 +2148,513 @@ impl RepoPilotApp {
         });
     }
 
+    fn render_operations_screen(&mut self, ui: &mut egui::Ui, t: MossTokens) {
+        ui.label(RichText::new(s::OPERATIONS_HEADING).strong().color(t.ink));
+        ui.label(
+            RichText::new(s::OPERATIONS_SUBTITLE_M3)
+                .small()
+                .color(t.muted),
+        );
+        ui.add_space(6.0);
+
+        if let Some(err) = self.last_error.clone() {
+            Frame::new()
+                .fill(t.error_tint)
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(err).color(t.error_on_tint));
+                        if ui.button(s::BTN_DISMISS).clicked() {
+                            self.last_error = None;
+                        }
+                    });
+                });
+            ui.add_space(6.0);
+        }
+
+        let mut reconcile_id: Option<String> = None;
+        let mut review_checkout_id: Option<String> = None;
+        let mut open_url: Option<String> = None;
+        let now = Utc::now();
+
+        ScrollArea::vertical().show(ui, |ui| {
+            if self.operations.is_empty() {
+                Frame::new()
+                    .fill(t.surface)
+                    .stroke(Stroke::new(1.0, t.divider))
+                    .inner_margin(Margin::same(18))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(s::OPERATIONS_EMPTY).color(t.muted));
+                    });
+            } else {
+                for op in &self.operations {
+                    let (label, color) = match (&op.phase, &op.outcome) {
+                        (OperationPhase::InFlightPersisted, _) => {
+                            (s::OP_STATE_IN_FLIGHT, t.warning)
+                        }
+                        (_, Some(PushOutcome::Verified { .. })) => (s::OP_STATE_VERIFIED, t.ok),
+                        (_, Some(PushOutcome::Rejected { .. })) => (s::OP_STATE_REJECTED, t.error),
+                        (_, Some(PushOutcome::ChangedSinceReview { .. })) => {
+                            (s::OP_STATE_CHANGED, t.warning)
+                        }
+                        (_, Some(PushOutcome::OutcomeUnknown { .. })) => {
+                            (s::OP_STATE_IN_FLIGHT, t.warning)
+                        }
+                        (_, Some(PushOutcome::Canceled)) => (s::OP_STATE_CANCELED, t.muted),
+                        _ => (s::OP_STATE_IN_FLIGHT, t.muted),
+                    };
+                    Frame::new()
+                        .fill(t.surface)
+                        .stroke(Stroke::new(1.0, t.divider))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(label).strong().color(color));
+                                ui.label(
+                                    RichText::new(&op.sanitized_destination)
+                                        .monospace()
+                                        .small()
+                                        .color(t.ink),
+                                );
+                                ui.label(
+                                    RichText::new(&op.destination_ref)
+                                        .monospace()
+                                        .small()
+                                        .color(t.muted),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} -> {}",
+                                        short_oid(Some(&op.expected_old_oid)),
+                                        short_oid(Some(&op.proposed_new_oid))
+                                    ))
+                                    .monospace()
+                                    .small()
+                                    .color(t.muted),
+                                );
+                                ui.label(
+                                    RichText::new(format_age(now, op.updated_at))
+                                        .small()
+                                        .color(t.muted),
+                                );
+                            });
+                            let detail = match &op.outcome {
+                                Some(PushOutcome::Rejected { sanitized_reason }) => {
+                                    Some(sanitized_reason.as_str())
+                                }
+                                Some(PushOutcome::ChangedSinceReview { reason }) => {
+                                    Some(reason.as_str())
+                                }
+                                Some(PushOutcome::OutcomeUnknown { reason }) => {
+                                    Some(reason.as_str())
+                                }
+                                Some(PushOutcome::Verified { .. }) => {
+                                    Some(s::OP_STATE_FOUND_ON_REMOTE)
+                                }
+                                _ => None,
+                            };
+                            if let Some(text) = detail {
+                                ui.label(RichText::new(text).small().color(t.muted));
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                if op.phase == OperationPhase::InFlightPersisted
+                                    && ui.button(s::BTN_CHECK_REMOTE).clicked()
+                                {
+                                    reconcile_id = Some(op.operation_id.clone());
+                                }
+                                if matches!(
+                                    op.outcome,
+                                    Some(PushOutcome::ChangedSinceReview { .. })
+                                ) && ui.button(s::BTN_REVIEW_AGAIN).clicked()
+                                {
+                                    review_checkout_id = Some(op.checkout_id.0.clone());
+                                }
+                                let web_url =
+                                    op.sanitized_destination.trim_end_matches(".git").to_owned();
+                                if web_url.starts_with("https://github.com/")
+                                    && ui.button(s::BTN_VIEW_ON_GITHUB).clicked()
+                                {
+                                    open_url = Some(web_url);
+                                }
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+            }
+
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new(s::OPERATIONS_DIAGNOSTIC_HEADING)
+                    .strong()
+                    .color(t.ink),
+            );
+            ui.label(
+                RichText::new(s::OPERATIONS_DIAGNOSTIC_NOTE)
+                    .small()
+                    .color(t.muted),
+            );
+            let mut diag_text = self.build_sanitized_diagnostic();
+            ui.add(
+                egui::TextEdit::multiline(&mut diag_text)
+                    .desired_rows(5)
+                    .desired_width(f32::INFINITY)
+                    .interactive(false),
+            );
+            if ui.button(s::BTN_COPY_DIAGNOSTIC).clicked() {
+                ui.ctx().copy_text(diag_text);
+                self.status_note = "Sanitized diagnostic copied".to_owned();
+            }
+        });
+
+        if let Some(operation_id) = reconcile_id {
+            self.send(AppCommand::ReconcileOperation { operation_id });
+        }
+        if let Some(checkout_id) = review_checkout_id {
+            self.send(AppCommand::PreparePush { checkout_id });
+        }
+        if let Some(url) = open_url {
+            self.open_validated_github_url(ui.ctx(), &url);
+        }
+    }
+
+    fn build_sanitized_diagnostic(&self) -> String {
+        let mut lines = vec![format!(
+            "RepoPilot {} | checkouts={} repos={} connections={} operations={} offline={} paused={}",
+            env!("CARGO_PKG_VERSION"),
+            self.checkouts.len(),
+            self.github_repos.len(),
+            self.connections.len(),
+            self.operations.len(),
+            self.offline,
+            self.background_paused
+        )];
+        for op in self.operations.iter().take(20) {
+            lines.push(format!(
+                "op={} dest={} ref={} {}->{} phase={:?} outcome={:?}",
+                op.operation_id,
+                op.sanitized_destination,
+                op.destination_ref,
+                short_oid(Some(&op.expected_old_oid)),
+                short_oid(Some(&op.proposed_new_oid)),
+                op.phase,
+                op.outcome
+            ));
+        }
+        lines.join("\n")
+    }
+
+    fn render_push_review_modal(&mut self, ctx: &Context, t: MossTokens) {
+        let Some(preview) = self.active_push_preview.clone() else {
+            return;
+        };
+        let mut cancel_clicked = false;
+        let mut confirm_clicked = false;
+        let mut load_diff_path: Option<String> = None;
+        let preview_id = preview.plan.preview_id.clone();
+        let is_submitting = self.push_in_flight_preview_id.as_deref() == Some(preview_id.as_str());
+        let branch_name = preview
+            .plan
+            .destination_ref
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&preview.plan.destination_ref);
+        let confirm_label = s::push_confirm_label(
+            preview.plan.outgoing_commit_count,
+            &preview.repo_full_name,
+            branch_name,
+        );
+
+        Window::new(s::PUSH_REVIEW_TITLE)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(680.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                Frame::window(&ctx.global_style())
+                    .fill(t.surface)
+                    .stroke(Stroke::new(1.0, t.control_border))
+                    .inner_margin(Margin::same(18)),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} ({})",
+                        preview.repo_full_name, preview.plan.account_login
+                    ))
+                    .strong()
+                    .color(t.ink),
+                );
+                ui.label(
+                    RichText::new(format!("Destination: {}", preview.plan.destination_url))
+                        .monospace()
+                        .small()
+                        .color(t.muted),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{} ({}) -> {} (expected {})",
+                        preview.plan.source_ref,
+                        short_oid(Some(&preview.plan.proposed_commit_oid)),
+                        preview.plan.destination_ref,
+                        short_oid(Some(&preview.plan.expected_old_remote_oid)),
+                    ))
+                    .monospace()
+                    .small()
+                    .color(t.muted),
+                );
+                ui.label(
+                    RichText::new(s::PUSH_SINGLE_BRANCH_NOTE)
+                        .small()
+                        .color(t.muted),
+                );
+                for note in &preview.preflight_notes {
+                    ui.label(RichText::new(note).small().color(t.warning));
+                }
+                if preview.plan.excluded_dirty_files > 0 {
+                    Frame::new()
+                        .fill(t.warning_tint)
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} ({} excluded)",
+                                    s::PUSH_UNCOMMITTED_WARNING,
+                                    preview.plan.excluded_dirty_files
+                                ))
+                                .small()
+                                .color(t.warning_on_tint),
+                            );
+                        });
+                }
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{} ({})",
+                        s::PUSH_COMMITS_HEADING,
+                        preview.outgoing_commits.len()
+                    ))
+                    .strong()
+                    .color(t.ink),
+                );
+                let total_pages = preview
+                    .outgoing_commits
+                    .len()
+                    .div_ceil(PUSH_COMMITS_PER_PAGE)
+                    .max(1);
+                if self.push_commit_page >= total_pages {
+                    self.push_commit_page = total_pages - 1;
+                }
+                let start = self.push_commit_page * PUSH_COMMITS_PER_PAGE;
+                let end = (start + PUSH_COMMITS_PER_PAGE).min(preview.outgoing_commits.len());
+                for commit in &preview.outgoing_commits[start..end] {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}  {} ({})",
+                            commit.short_oid, commit.subject, commit.author
+                        ))
+                        .monospace()
+                        .small()
+                        .color(t.ink),
+                    );
+                }
+                if total_pages > 1 {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                self.push_commit_page > 0,
+                                egui::Button::new(s::BTN_PREV_PAGE),
+                            )
+                            .clicked()
+                        {
+                            self.push_commit_page = self.push_commit_page.saturating_sub(1);
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "Page {} / {total_pages}",
+                                self.push_commit_page + 1
+                            ))
+                            .small()
+                            .color(t.muted),
+                        );
+                        if ui
+                            .add_enabled(
+                                self.push_commit_page + 1 < total_pages,
+                                egui::Button::new(s::BTN_NEXT_PAGE),
+                            )
+                            .clicked()
+                        {
+                            self.push_commit_page += 1;
+                        }
+                    });
+                }
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{} ({})",
+                        s::PUSH_FILES_HEADING,
+                        preview.changed_files.len()
+                    ))
+                    .strong()
+                    .color(t.ink),
+                );
+                ScrollArea::vertical()
+                    .id_salt("rp_push_files_scroll")
+                    .max_height(110.0)
+                    .show(ui, |ui| {
+                        for file in &preview.changed_files {
+                            ui.horizontal(|ui| {
+                                let marker = if file.is_binary {
+                                    "binary"
+                                } else {
+                                    file.status.as_str()
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{marker}  {} (+{}/-{})",
+                                        file.path, file.additions, file.deletions
+                                    ))
+                                    .monospace()
+                                    .small()
+                                    .color(t.muted),
+                                );
+                                if ui.button(s::BTN_VIEW_DIFF).clicked() {
+                                    load_diff_path = Some(file.path.clone());
+                                }
+                            });
+                        }
+                    });
+
+                if let Some((pid, diff)) = &self.loaded_push_diff
+                    && pid == &preview_id
+                {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(&diff.path).strong().small().color(t.ink));
+                    if diff.is_binary {
+                        ui.label(RichText::new(s::PUSH_DIFF_BINARY).small().color(t.muted));
+                    } else {
+                        if diff.truncated {
+                            ui.label(
+                                RichText::new(s::PUSH_DIFF_TRUNCATED)
+                                    .small()
+                                    .color(t.warning),
+                            );
+                        }
+                        let mut diff_text = diff.text.clone();
+                        ScrollArea::vertical()
+                            .id_salt("rp_push_diff_scroll")
+                            .max_height(130.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut diff_text)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_width(f32::INFINITY)
+                                        .interactive(false),
+                                );
+                            });
+                    }
+                }
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let cancel_resp = ui.button(s::BTN_CANCEL);
+                    if self.push_preview_just_opened {
+                        // Cancel receives default focus on open (PUSH-04).
+                        cancel_resp.request_focus();
+                        self.push_preview_just_opened = false;
+                    }
+                    if cancel_resp.clicked() {
+                        cancel_clicked = true;
+                    }
+                    let confirm_btn = egui::Button::new(
+                        RichText::new(&confirm_label).color(t.accent_fg).strong(),
+                    )
+                    .fill(t.accent);
+                    if ui.add_enabled(!is_submitting, confirm_btn).clicked() {
+                        confirm_clicked = true;
+                    }
+                });
+            });
+
+        if let Some(path) = load_diff_path {
+            self.send(AppCommand::LoadPushFileDiff {
+                preview_id: preview_id.clone(),
+                path,
+            });
+        }
+        if cancel_clicked {
+            self.active_push_preview = None;
+            self.loaded_push_diff = None;
+            self.push_in_flight_preview_id = None;
+            self.send(AppCommand::CancelPush { preview_id });
+        } else if confirm_clicked {
+            self.push_in_flight_preview_id = Some(preview_id.clone());
+            self.send(AppCommand::ConfirmPush { preview_id });
+        }
+    }
+
+    fn render_push_blocked_modal(&mut self, ctx: &Context, t: MossTokens) {
+        let Some(dialog) = self.push_blocked_dialog.clone() else {
+            return;
+        };
+        let mut close = false;
+        let mut open_folder = false;
+        let mut open_url: Option<String> = None;
+
+        Window::new(s::PUSH_BLOCKED_TITLE)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(520.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                Frame::window(&ctx.global_style())
+                    .fill(t.surface)
+                    .stroke(Stroke::new(1.0, t.control_border))
+                    .inner_margin(Margin::same(18)),
+            )
+            .show(ctx, |ui| {
+                for reason in &dialog.reasons {
+                    ui.label(RichText::new(format!("- {reason}")).color(t.error));
+                }
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(s::BTN_OPEN_FOLDER).clicked() {
+                        open_folder = true;
+                    }
+                    if let Some(url) = &dialog.github_url
+                        && url.starts_with("https://github.com/")
+                        && ui.button(s::BTN_VIEW_ON_GITHUB).clicked()
+                    {
+                        open_url = Some(url.clone());
+                    }
+                    if ui.button(s::BTN_DISMISS).clicked() {
+                        close = true;
+                    }
+                });
+            });
+
+        if open_folder {
+            self.open_folder_in_explorer(&dialog.folder_path);
+        }
+        if let Some(url) = open_url {
+            self.open_validated_github_url(ctx, &url);
+        }
+        if close {
+            self.push_blocked_dialog = None;
+        }
+    }
+
+    fn open_validated_github_url(&mut self, ctx: &Context, raw: &str) {
+        if raw.starts_with("https://github.com/")
+            && !raw.contains('@')
+            && !raw.chars().any(char::is_whitespace)
+        {
+            ctx.open_url(egui::OpenUrl::new_tab(raw));
+        } else {
+            self.last_error = Some("Refusing to open untrusted external URL.".to_owned());
+        }
+    }
+
     fn render_relocate_modal(&mut self, ctx: &Context, t: MossTokens) {
         let Some(old_id) = self.relocate_target_id.clone() else {
             return;
@@ -2066,12 +2731,11 @@ impl eframe::App for RepoPilotApp {
             .show(ui, |ui| match self.screen {
                 Screen::Dashboard => self.render_dashboard(ui, t),
                 Screen::Activity => self.render_activity_screen(ui, t),
-                Screen::Operations => {
-                    ui.label(RichText::new(s::NAV_OPERATIONS).strong().color(t.ink));
-                    ui.label(RichText::new(s::OPERATIONS_SUBTITLE).color(t.muted));
-                }
+                Screen::Operations => self.render_operations_screen(ui, t),
                 Screen::Settings => self.render_settings_screen(ui, t),
             });
+        self.render_push_review_modal(&ctx, t);
+        self.render_push_blocked_modal(&ctx, t);
         self.render_relocate_modal(&ctx, t);
     }
 

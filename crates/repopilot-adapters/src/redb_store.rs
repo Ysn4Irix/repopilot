@@ -124,6 +124,24 @@ impl RedbStore {
         Ok(backup_path)
     }
 
+    pub fn load_operations(&self) -> Result<Vec<OperationRecord>, PortError> {
+        let mut ops: Vec<OperationRecord> = self.load_all_json(OPERATIONS_TABLE)?;
+        ops.sort_by_key(|o| std::cmp::Reverse(o.updated_at));
+        Ok(ops)
+    }
+
+    pub fn save_operations(&self, ops: &[OperationRecord]) -> Result<(), PortError> {
+        let pairs: Vec<(String, Vec<u8>)> = ops
+            .iter()
+            .map(|o| {
+                serde_json::to_vec(o)
+                    .map(|b| (o.operation_id.clone(), b))
+                    .map_err(|e| PortError::Storage(e.to_string()))
+            })
+            .collect::<Result<_, _>>()?;
+        self.replace_table_bytes(OPERATIONS_TABLE, &pairs)
+    }
+
     pub fn load_unresolved_operations(&self) -> Result<Vec<OperationRecord>, PortError> {
         let read_txn = self
             .db

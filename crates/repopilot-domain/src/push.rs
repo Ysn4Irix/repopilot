@@ -12,12 +12,18 @@ pub enum PushBlocker {
     EmbeddedCredentialsInUrl,
     MismatchedPushDestination,
     MultiplePushTargets,
+    UrlRewriteRuleDetected,
     RepositoryInActiveOperation,
     HasConflicts,
     PrePushHookDetected,
     LfsRequired,
     NotEligibleSyncState,
     UnsupportedRepositoryKind,
+    UpstreamMissing,
+    UnresolvedOperationPending,
+    NotLinkedToGitHub,
+    OfflineMode,
+    DestinationBranchMissing,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,17 +35,29 @@ pub struct PushEligibilityInput {
     pub has_embedded_credentials: bool,
     pub destination_matches_linked_repo: bool,
     pub push_target_count: usize,
+    pub has_url_rewrite_rule: bool,
     pub active_git_operation: bool,
     pub has_conflicts: bool,
     pub has_pre_push_hook: bool,
     pub requires_lfs: bool,
     pub is_bare_or_submodule: bool,
+    pub upstream_missing: bool,
+    pub has_unresolved_operation: bool,
+    pub is_linked: bool,
+    pub is_offline: bool,
+    pub destination_branch_exists: bool,
 }
 
 pub fn check_push_eligibility(input: &PushEligibilityInput) -> Result<(), Vec<PushBlocker>> {
     let mut blockers = Vec::new();
+    if input.is_offline {
+        blockers.push(PushBlocker::OfflineMode);
+    }
     if input.is_bare_or_submodule {
         blockers.push(PushBlocker::UnsupportedRepositoryKind);
+    }
+    if !input.is_linked {
+        blockers.push(PushBlocker::NotLinkedToGitHub);
     }
     if !input.connection_can_write {
         blockers.push(PushBlocker::ReadOnlyConnection);
@@ -53,11 +71,23 @@ pub fn check_push_eligibility(input: &PushEligibilityInput) -> Result<(), Vec<Pu
     if input.has_embedded_credentials {
         blockers.push(PushBlocker::EmbeddedCredentialsInUrl);
     }
+    if input.has_url_rewrite_rule {
+        blockers.push(PushBlocker::UrlRewriteRuleDetected);
+    }
     if !input.destination_matches_linked_repo {
         blockers.push(PushBlocker::MismatchedPushDestination);
     }
     if input.push_target_count != 1 {
         blockers.push(PushBlocker::MultiplePushTargets);
+    }
+    if input.upstream_missing {
+        blockers.push(PushBlocker::UpstreamMissing);
+    }
+    if !input.destination_branch_exists {
+        blockers.push(PushBlocker::DestinationBranchMissing);
+    }
+    if input.has_unresolved_operation {
+        blockers.push(PushBlocker::UnresolvedOperationPending);
     }
     if input.active_git_operation {
         blockers.push(PushBlocker::RepositoryInActiveOperation);
@@ -80,6 +110,42 @@ pub fn check_push_eligibility(input: &PushEligibilityInput) -> Result<(), Vec<Pu
     } else {
         Err(blockers)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutgoingCommit {
+    pub oid: String,
+    pub short_oid: String,
+    pub subject: String,
+    pub author: String,
+    pub committed_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushChangedFile {
+    pub path: String,
+    pub status: String,
+    pub additions: usize,
+    pub deletions: usize,
+    pub is_binary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushFileDiff {
+    pub path: String,
+    pub text: String,
+    pub is_binary: bool,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushReviewPreview {
+    pub plan: PushPlan,
+    pub repo_full_name: String,
+    pub checkout_path: String,
+    pub outgoing_commits: Vec<OutgoingCommit>,
+    pub changed_files: Vec<PushChangedFile>,
+    pub preflight_notes: Vec<String>,
 }
 
 /// Immutable preview created before confirmation and consumed once.
@@ -142,11 +208,17 @@ mod tests {
             has_embedded_credentials: false,
             destination_matches_linked_repo: true,
             push_target_count: 1,
+            has_url_rewrite_rule: false,
             active_git_operation: false,
             has_conflicts: false,
             has_pre_push_hook: false,
             requires_lfs: false,
             is_bare_or_submodule: false,
+            upstream_missing: false,
+            has_unresolved_operation: false,
+            is_linked: true,
+            is_offline: false,
+            destination_branch_exists: true,
         }
     }
 

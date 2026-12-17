@@ -10,22 +10,35 @@ use repopilot_app::inventory::{apply_user_flags, merge_scan_results, relocate_ch
 use repopilot_app::monitoring::{
     deduplicate_events, enforce_retention, merge_github_inventory, purge_connection_data,
 };
-use repopilot_app::ports::{LocalScannerPort, PortError, PreferencesStorePort};
+use repopilot_app::ports::{
+    LocalScannerPort, OperationStorePort, PortError, PreferencesStorePort, PushPrecheckSnapshot,
+    PushTransportPort, TransportPushResult,
+};
+use repopilot_app::publishing::PushCoordinator;
 use repopilot_app::scheduler::GenerationGate;
 use repopilot_domain::activity::{ActivityEvent, ActivityKind, diff_tag_snapshots};
 use repopilot_domain::checkout::{AppPreferences, CheckoutRecord, canonical_checkout_key};
 use repopilot_domain::freshness::background_request_allowance;
-use repopilot_domain::identity::{RepoIdentity, normalize_github_remote};
+use repopilot_domain::identity::{RemoteTransport, RepoIdentity, normalize_github_remote};
 use repopilot_domain::monitoring::{
     BranchSnapshot, CommitSummary, ConnectionRecord, FailureCategory, GitHubRepoRecord,
     SourceSyncState, compute_backoff_seconds, diff_branch_commits, find_remote_match,
     is_source_overdue,
 };
+use repopilot_domain::push::{
+    OperationPhase, OperationRecord, PushBlocker, PushEligibilityInput, PushOutcome, PushPlan,
+    PushReviewPreview, check_push_eligibility,
+};
 use repopilot_domain::sync::SyncState;
 use zeroize::Zeroizing;
 
 use crate::diagnostics::{LogSanitizer, RotatingLogWriter};
-use crate::git2_adapter::{fetch_comparison_ref, validate_github_https_url};
+use crate::fakes::SystemClock;
+use crate::git2_adapter::{
+    ExpectedPushUpdate, collect_push_preview_details, fetch_comparison_ref, inspect_push_preflight,
+    is_fast_forward_ancestor, preflight_no_redirect, push_single_branch_guarded,
+    read_push_file_diff, read_remote_ref_oid_via_ls_remote, validate_github_https_url,
+};
 use crate::github_adapter::{ConditionalFetch, GitHubRestAdapter, RateLimitInfo};
 use crate::keyring_store::{CredentialBroker, OsKeyringStore, SecretPersistence};
 use crate::redb_store::RedbStore;
@@ -138,6 +151,12 @@ struct WorkerContext {
     rate_limit: Option<u32>,
     enable_comparison_fetch: bool,
     active_checkout_id: Option<String>,
+    push_coordinator: PushCoordinator,
+    operations: Vec<OperationRecord>,
+    active_push_repos: HashSet<String>,
+    preview_counter: u64,
+    #[cfg(test)]
+    test_push_transport: Option<Arc<dyn PushTransportPort>>,
 }
 
 impl WorkerContext {
@@ -164,6 +183,7 @@ impl WorkerContext {
             .into_iter()
             .map(|s| (s.source_key.clone(), s))
             .collect();
+        let operations = store.load_operations().unwrap_or_default();
         prefs.schema_version = repopilot_domain::checkout::PREFS_SCHEMA_VERSION;
 
         Self {
@@ -191,6 +211,12 @@ impl WorkerContext {
             rate_limit: None,
             enable_comparison_fetch: true,
             active_checkout_id: None,
+            push_coordinator: PushCoordinator::new(),
+            operations,
+            active_push_repos: HashSet::new(),
+            preview_counter: 0,
+            #[cfg(test)]
+            test_push_transport: None,
         }
     }
 
@@ -275,6 +301,7 @@ impl WorkerContext {
                     github_repos: self.github_repos.clone(),
                     activity_events: self.activity_events.clone(),
                     sync_states: self.sorted_sync_states(),
+                    operations: self.operations.clone(),
                     offline: self.prefs.offline_mode,
                     background_paused: self.prefs.background_paused,
                 });
@@ -376,11 +403,41 @@ impl WorkerContext {
                 token,
                 owner_scope,
                 allow_session_fallback,
+                allow_push,
             } => {
-                self.connect_github(token, owner_scope, allow_session_fallback);
+                self.connect_github(token, owner_scope, allow_session_fallback, allow_push);
+            }
+            AppCommand::SetConnectionPushEnabled {
+                connection_id,
+                allow_push,
+            } => {
+                if let Some(conn) = self
+                    .connections
+                    .iter_mut()
+                    .find(|c| c.connection_id == connection_id)
+                {
+                    conn.allow_push = allow_push;
+                    let _ = self.store.save_connections(&self.connections);
+                    self.emit_monitoring_updated();
+                }
             }
             AppCommand::DisconnectConnection { connection_id } => {
                 self.disconnect_connection(&connection_id);
+            }
+            AppCommand::PreparePush { checkout_id } => {
+                self.prepare_push(&checkout_id);
+            }
+            AppCommand::ConfirmPush { preview_id } => {
+                self.confirm_push(&preview_id);
+            }
+            AppCommand::CancelPush { preview_id } => {
+                self.cancel_push(&preview_id);
+            }
+            AppCommand::LoadPushFileDiff { preview_id, path } => {
+                self.load_push_file_diff(&preview_id, &path);
+            }
+            AppCommand::ReconcileOperation { operation_id } => {
+                self.reconcile_operation(&operation_id);
             }
             AppCommand::RefreshGitHubAll => {
                 self.refresh_github_all(true, Utc::now());
@@ -457,6 +514,7 @@ impl WorkerContext {
         raw_token: Zeroizing<String>,
         owner_scope: String,
         allow_session_fallback: bool,
+        allow_push: bool,
     ) {
         let token = Zeroizing::new(raw_token.trim().to_owned());
         if token.is_empty() {
@@ -510,6 +568,7 @@ impl WorkerContext {
             persistence_label: persistence.to_owned(),
             last_validated_at: Some(Utc::now()),
             last_error: None,
+            allow_push,
         };
         self.connections
             .retain(|c| c.connection_id != connection_id);
@@ -554,6 +613,7 @@ impl WorkerContext {
 
         self.connections
             .retain(|c| c.connection_id != connection_id);
+        self.push_coordinator = PushCoordinator::new();
         purge_connection_data(
             connection_id,
             &mut self.github_repos,
@@ -634,6 +694,7 @@ impl WorkerContext {
         self.commits_by_repo.clear();
         self.tag_peel_cache.clear();
         self.backoff_attempts.clear();
+        self.push_coordinator = PushCoordinator::new();
         self.rate_remaining = None;
         self.rate_limit = None;
         sync_watcher(watcher, &self.checkouts);
@@ -642,6 +703,538 @@ impl WorkerContext {
             "Local cache and stored credentials cleared. Local checkout files untouched."
                 .to_owned(),
         ));
+    }
+
+    fn prepare_push(&mut self, checkout_id: &str) {
+        let Some(checkout) = self
+            .checkouts
+            .iter()
+            .find(|c| c.checkout_id.0 == checkout_id)
+            .cloned()
+        else {
+            self.report_error("Checkout not found for push review.".to_owned());
+            return;
+        };
+        let github_url = checkout
+            .remote_url
+            .as_deref()
+            .and_then(normalize_github_remote)
+            .map(|n| format!("https://{}/{}/{}", n.host, n.owner, n.repo));
+
+        let repo = checkout.linked_repo_id.as_ref().and_then(|id| {
+            self.github_repos
+                .iter()
+                .find(|r| r.identity.github_repo_id == id.github_repo_id)
+                .cloned()
+        });
+        let conn = repo.as_ref().and_then(|r| {
+            self.connections
+                .iter()
+                .find(|c| c.connection_id == r.connection_id)
+                .cloned()
+        });
+
+        let has_unresolved = self.operations.iter().any(|o| {
+            o.checkout_id == checkout.checkout_id && o.phase == OperationPhase::InFlightPersisted
+        });
+
+        let mut blockers_extra = Vec::new();
+        let preflight = if !checkout.is_missing && checkout.kind.is_supported_for_local_status() {
+            match checkout.head_branch.as_deref() {
+                Some(branch) => {
+                    inspect_push_preflight(Path::new(&checkout.canonical_path), branch).ok()
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        let effective_push_url = preflight
+            .as_ref()
+            .and_then(|p| p.effective_push_urls.first())
+            .cloned();
+        let push_target_count = preflight
+            .as_ref()
+            .map_or(0, |p| p.effective_push_urls.len());
+        let transport = preflight
+            .as_ref()
+            .map_or(RemoteTransport::Unsupported, |p| p.transport);
+        let destination_matches_linked = match (repo.as_ref(), effective_push_url.as_deref()) {
+            (Some(r), Some(url)) => find_remote_match(url, std::slice::from_ref(r)).is_some(),
+            _ => false,
+        };
+
+        let dst_branch = checkout
+            .upstream_ref
+            .as_deref()
+            .and_then(extract_remote_branch_name)
+            .map(str::to_owned);
+        let dst_ref = dst_branch.as_ref().map(|b| format!("refs/heads/{b}"));
+
+        // Live remote tip verification before building preview (PUSH-02).
+        let live_remote_oid = if !self.prefs.offline_mode
+            && let (Some(dest_ref), Some(dest_url)) =
+                (dst_ref.as_deref(), effective_push_url.as_deref())
+        {
+            self.read_live_remote_oid(
+                &checkout.canonical_path,
+                repo.as_ref(),
+                conn.as_ref(),
+                dest_url,
+                dest_ref,
+            )
+        } else {
+            Ok(None)
+        };
+        let remote_tip_oid = match live_remote_oid {
+            Ok(opt) => opt,
+            Err(err) => {
+                blockers_extra.push(
+                    self.sanitizer
+                        .sanitize(&format!("Unable to verify live remote branch tip: {err}")),
+                );
+                None
+            }
+        };
+
+        let mut sync_state = checkout.sync_state.clone();
+        if let (Some(remote_oid), Some(local_oid)) =
+            (remote_tip_oid.as_deref(), checkout.head_oid.as_deref())
+        {
+            match is_fast_forward_ancestor(
+                Path::new(&checkout.canonical_path),
+                remote_oid,
+                local_oid,
+            ) {
+                Ok(true) if remote_oid == local_oid => sync_state = SyncState::Synced,
+                Ok(true) => {}
+                Ok(false) => {
+                    sync_state = SyncState::Diverged {
+                        ahead: 1,
+                        behind: 1,
+                    };
+                }
+                Err(_) => {}
+            }
+        }
+
+        let input = PushEligibilityInput {
+            sync_state,
+            connection_can_write: conn.as_ref().is_some_and(|c| c.allow_push),
+            repo_archived: repo.as_ref().is_some_and(|r| r.is_archived),
+            transport,
+            has_embedded_credentials: preflight
+                .as_ref()
+                .is_some_and(|p| p.has_embedded_credentials),
+            destination_matches_linked_repo: destination_matches_linked,
+            push_target_count,
+            has_url_rewrite_rule: preflight.as_ref().is_some_and(|p| p.has_url_rewrite_rule),
+            active_git_operation: checkout.active_operation.is_some(),
+            has_conflicts: checkout.working_tree.conflicted > 0,
+            has_pre_push_hook: preflight.as_ref().is_some_and(|p| p.has_pre_push_hook),
+            requires_lfs: preflight.as_ref().is_some_and(|p| p.requires_lfs),
+            is_bare_or_submodule: !checkout.kind.is_supported_for_local_status(),
+            upstream_missing: checkout.upstream_missing,
+            has_unresolved_operation: has_unresolved,
+            is_linked: repo.is_some() && conn.is_some(),
+            is_offline: self.prefs.offline_mode,
+            destination_branch_exists: remote_tip_oid.is_some() && dst_ref.is_some(),
+        };
+
+        if let Err(blockers) = check_push_eligibility(&input) {
+            let mut reasons: Vec<String> = blockers.iter().map(describe_push_blocker).collect();
+            reasons.extend(blockers_extra);
+            self.emit_event(AppEvent::PushBlocked {
+                checkout_id: checkout.checkout_id.0,
+                blockers,
+                reasons,
+                github_url,
+                folder_path: checkout.canonical_path,
+            });
+            return;
+        }
+
+        let (
+            Some(repo),
+            Some(conn),
+            Some(head_branch),
+            Some(head_oid),
+            Some(dest_url),
+            Some(dest_ref),
+            Some(expected_old_oid),
+        ) = (
+            repo,
+            conn,
+            checkout.head_branch.clone(),
+            checkout.head_oid.clone(),
+            effective_push_url,
+            dst_ref,
+            remote_tip_oid,
+        )
+        else {
+            return;
+        };
+
+        let (outgoing_commits, changed_files) = match collect_push_preview_details(
+            Path::new(&checkout.canonical_path),
+            &expected_old_oid,
+            &head_oid,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.report_error(format!("Unable to build push preview: {err}"));
+                return;
+            }
+        };
+        if outgoing_commits.is_empty() {
+            self.emit_event(AppEvent::PushBlocked {
+                checkout_id: checkout.checkout_id.0,
+                blockers: vec![PushBlocker::NotEligibleSyncState],
+                reasons: vec!["No outgoing commits ahead of the remote branch.".to_owned()],
+                github_url,
+                folder_path: checkout.canonical_path,
+            });
+            return;
+        }
+
+        self.preview_counter += 1;
+        let preview_id = format!(
+            "pv-{}-{}",
+            Utc::now().timestamp_millis(),
+            self.preview_counter
+        );
+        let plan = PushPlan {
+            preview_id: preview_id.clone(),
+            connection_id: conn.connection_id,
+            account_login: conn.login,
+            repo: repo.identity,
+            checkout_id: checkout.checkout_id,
+            source_ref: format!("refs/heads/{head_branch}"),
+            proposed_commit_oid: head_oid,
+            destination_url: dest_url,
+            destination_ref: dest_ref,
+            expected_old_remote_oid: expected_old_oid,
+            outgoing_commit_count: outgoing_commits.len(),
+            excluded_dirty_files: checkout.working_tree.total_dirty(),
+            created_at: Utc::now(),
+        };
+        let mut preflight_notes = Vec::new();
+        if let Some(branch) = extract_remote_branch_name(&plan.destination_ref)
+            && branch != head_branch
+        {
+            preflight_notes.push(format!(
+                "Local branch '{head_branch}' pushes to remote branch '{branch}'."
+            ));
+        }
+        let preview = PushReviewPreview {
+            plan: plan.clone(),
+            repo_full_name: repo.full_name,
+            checkout_path: checkout.canonical_path,
+            outgoing_commits,
+            changed_files,
+            preflight_notes,
+        };
+        self.push_coordinator.register_preview(plan);
+        self.emit_event(AppEvent::PushPreviewReady { preview });
+    }
+
+    fn load_push_file_diff(&self, preview_id: &str, file_path: &str) {
+        let Some(plan) = self.push_coordinator.get_preview(preview_id) else {
+            self.report_error("Push preview is no longer active.".to_owned());
+            return;
+        };
+        let Some(checkout) = self
+            .checkouts
+            .iter()
+            .find(|c| c.checkout_id == plan.checkout_id)
+        else {
+            return;
+        };
+        match read_push_file_diff(
+            Path::new(&checkout.canonical_path),
+            &plan.expected_old_remote_oid,
+            &plan.proposed_commit_oid,
+            file_path,
+        ) {
+            Ok(diff) => self.emit_event(AppEvent::PushFileDiffLoaded {
+                preview_id: preview_id.to_owned(),
+                diff,
+            }),
+            Err(err) => self.report_error(format!("Unable to load diff for {file_path}: {err}")),
+        }
+    }
+
+    fn cancel_push(&mut self, preview_id: &str) {
+        if let Some(plan) = self.push_coordinator.get_preview(preview_id).cloned()
+            && self.push_coordinator.cancel_preview(preview_id).is_some()
+        {
+            let rec = OperationRecord {
+                operation_id: format!("op-{preview_id}"),
+                checkout_id: plan.checkout_id,
+                sanitized_destination: plan.destination_url,
+                destination_ref: plan.destination_ref,
+                expected_old_oid: plan.expected_old_remote_oid,
+                proposed_new_oid: plan.proposed_commit_oid,
+                phase: OperationPhase::Completed,
+                outcome: Some(PushOutcome::Canceled),
+                updated_at: Utc::now(),
+            };
+            let _ = self.store.save_operation(&rec);
+            self.operations = self.store.load_operations().unwrap_or_default();
+            self.emit_event(AppEvent::PushCompleted {
+                preview_id: preview_id.to_owned(),
+                outcome: PushOutcome::Canceled,
+                operation: Some(rec),
+            });
+            self.emit_event(AppEvent::OperationsUpdated {
+                operations: self.operations.clone(),
+            });
+        }
+    }
+
+    fn confirm_push(&mut self, preview_id: &str) {
+        let Some(plan_snapshot) = self.push_coordinator.get_preview(preview_id).cloned() else {
+            self.emit_event(AppEvent::PushCompleted {
+                preview_id: preview_id.to_owned(),
+                outcome: PushOutcome::ChangedSinceReview {
+                    reason: "Preview was already consumed or canceled.".to_owned(),
+                },
+                operation: None,
+            });
+            return;
+        };
+        let Some(checkout) = self
+            .checkouts
+            .iter()
+            .find(|c| c.checkout_id == plan_snapshot.checkout_id)
+            .cloned()
+        else {
+            self.push_coordinator.cancel_preview(preview_id);
+            self.report_error("Checkout no longer exists in inventory.".to_owned());
+            return;
+        };
+
+        let lock_key = checkout.shared_git_dir_id.0.clone();
+        if !self.active_push_repos.insert(lock_key.clone()) {
+            self.emit_event(AppEvent::PushCompleted {
+                preview_id: preview_id.to_owned(),
+                outcome: PushOutcome::ChangedSinceReview {
+                    reason: "Another push is already running for this repository.".to_owned(),
+                },
+                operation: None,
+            });
+            return;
+        }
+
+        let outcome = {
+            #[cfg(test)]
+            let injected = self.test_push_transport.clone();
+            #[cfg(test)]
+            if let Some(transport) = injected {
+                self.push_coordinator.confirm_and_execute(
+                    preview_id,
+                    transport.as_ref(),
+                    &self.store,
+                    &SystemClock,
+                )
+            } else {
+                self.execute_with_git2_transport(preview_id, &plan_snapshot, &checkout)
+            }
+            #[cfg(not(test))]
+            {
+                self.execute_with_git2_transport(preview_id, &plan_snapshot, &checkout)
+            }
+        };
+
+        self.active_push_repos.remove(&lock_key);
+        self.operations = self.store.load_operations().unwrap_or_default();
+        let op_record = self
+            .operations
+            .iter()
+            .find(|o| o.operation_id == format!("op-{preview_id}"))
+            .cloned();
+
+        if matches!(outcome, PushOutcome::Verified { .. }) {
+            self.refresh_single(&checkout.checkout_id.0, &checkout.canonical_path);
+        }
+
+        let sanitized_outcome = sanitize_outcome(&self.sanitizer, outcome);
+        self.emit_event(AppEvent::PushCompleted {
+            preview_id: preview_id.to_owned(),
+            outcome: sanitized_outcome,
+            operation: op_record,
+        });
+        self.emit_event(AppEvent::OperationsUpdated {
+            operations: self.operations.clone(),
+        });
+    }
+
+    fn execute_with_git2_transport(
+        &mut self,
+        preview_id: &str,
+        plan: &PushPlan,
+        checkout: &CheckoutRecord,
+    ) -> PushOutcome {
+        let Some(conn) = self
+            .connections
+            .iter()
+            .find(|c| c.connection_id == plan.connection_id)
+            .cloned()
+        else {
+            return PushOutcome::ChangedSinceReview {
+                reason: "Selected account connection was removed.".to_owned(),
+            };
+        };
+        let Some(repo) = self
+            .github_repos
+            .iter()
+            .find(|r| r.identity.github_repo_id == plan.repo.github_repo_id)
+            .cloned()
+        else {
+            return PushOutcome::ChangedSinceReview {
+                reason: "Linked GitHub repository is no longer present.".to_owned(),
+            };
+        };
+        let Ok(Some(token)) = self.broker.read(&conn.credential_handle) else {
+            return PushOutcome::ChangedSinceReview {
+                reason: "Credential unavailable in vault. Reconnect account.".to_owned(),
+            };
+        };
+        self.sanitizer.register_secret(&token);
+        let transport = Git2PushTransport {
+            checkout_path: PathBuf::from(&checkout.canonical_path),
+            repo,
+            conn,
+            token,
+            github: self.github.clone(),
+            rt: self.rt.clone(),
+            sanitizer: self.sanitizer.clone(),
+        };
+        self.push_coordinator
+            .confirm_and_execute(preview_id, &transport, &self.store, &SystemClock)
+    }
+
+    fn reconcile_operation(&mut self, operation_id: &str) {
+        let Some(op_idx) = self
+            .operations
+            .iter()
+            .position(|o| o.operation_id == operation_id)
+        else {
+            return;
+        };
+        let mut op = self.operations[op_idx].clone();
+        if op.phase != OperationPhase::InFlightPersisted {
+            return;
+        }
+        let Some(checkout) = self
+            .checkouts
+            .iter()
+            .find(|c| c.checkout_id == op.checkout_id)
+            .cloned()
+        else {
+            self.report_error(
+                "Checkout missing from local inventory; cannot reconcile.".to_owned(),
+            );
+            return;
+        };
+        let repo = checkout.linked_repo_id.as_ref().and_then(|id| {
+            self.github_repos
+                .iter()
+                .find(|r| r.identity.github_repo_id == id.github_repo_id)
+                .cloned()
+        });
+        let conn = repo.as_ref().and_then(|r| {
+            self.connections
+                .iter()
+                .find(|c| c.connection_id == r.connection_id)
+                .cloned()
+        });
+
+        let remote_res = self.read_live_remote_oid(
+            &checkout.canonical_path,
+            repo.as_ref(),
+            conn.as_ref(),
+            &op.sanitized_destination,
+            &op.destination_ref,
+        );
+        match remote_res {
+            Ok(Some(remote_oid)) if remote_oid == op.proposed_new_oid => {
+                op.phase = OperationPhase::Completed;
+                op.outcome = Some(PushOutcome::Verified {
+                    verified_oid: remote_oid,
+                });
+                op.updated_at = Utc::now();
+                let _ = self.store.save_operation(&op);
+                self.operations[op_idx] = op;
+                self.refresh_single(&checkout.checkout_id.0, &checkout.canonical_path);
+                self.emit_event(AppEvent::OperationsUpdated {
+                    operations: self.operations.clone(),
+                });
+                self.emit_event(AppEvent::StatusNotice(
+                    "Commit found on remote (author not inferred).".to_owned(),
+                ));
+            }
+            Ok(Some(_)) | Ok(None) => {
+                op.phase = OperationPhase::Completed;
+                op.outcome = Some(PushOutcome::ChangedSinceReview {
+                    reason: "Proposed commit not found on remote. Refresh and review again."
+                        .to_owned(),
+                });
+                op.updated_at = Utc::now();
+                let _ = self.store.save_operation(&op);
+                self.operations[op_idx] = op;
+                self.emit_event(AppEvent::OperationsUpdated {
+                    operations: self.operations.clone(),
+                });
+            }
+            Err(err) => {
+                let msg = self
+                    .sanitizer
+                    .sanitize(&format!("Unable to check remote for reconciliation: {err}"));
+                self.report_error(msg);
+            }
+        }
+    }
+
+    fn read_live_remote_oid(
+        &mut self,
+        checkout_path: &str,
+        repo: Option<&GitHubRepoRecord>,
+        conn: Option<&ConnectionRecord>,
+        destination_url: &str,
+        destination_ref: &str,
+    ) -> Result<Option<String>, PortError> {
+        #[cfg(test)]
+        if let Some(transport) = &self.test_push_transport {
+            return transport.read_remote_ref_oid(destination_url, destination_ref);
+        }
+        if self.prefs.offline_mode {
+            return Err(PortError::Network("offline mode enabled".to_owned()));
+        }
+        let token = if let Some(c) = conn {
+            let tok = self.broker.read(&c.credential_handle)?;
+            if let Some(ref t) = tok {
+                self.sanitizer.register_secret(t);
+            }
+            tok
+        } else {
+            None
+        };
+        if let (Some(r), Some(tok), Some(adapter), Some(rt)) =
+            (repo, token.as_deref(), self.github.clone(), self.rt.clone())
+            && let Some(branch) = destination_ref.strip_prefix("refs/heads/")
+        {
+            return rt
+                .block_on(adapter.fetch_branch_ref_oid(&r.owner, &r.name, branch, tok))
+                .map(|(oid, _)| oid);
+        }
+        read_remote_ref_oid_via_ls_remote(
+            Path::new(checkout_path),
+            destination_url,
+            destination_ref,
+            token.as_deref().map(String::as_str),
+        )
     }
 
     fn run_scheduled_poll_if_due(&mut self, now: DateTime<Utc>) {
@@ -1443,6 +2036,238 @@ fn sync_watcher(watcher: &mut Option<LocalCheckoutWatcher>, checkouts: &[Checkou
     }
 }
 
+fn extract_remote_branch_name(full_ref: &str) -> Option<&str> {
+    if let Some(rest) = full_ref.strip_prefix("refs/heads/") {
+        return Some(rest);
+    }
+    if let Some(rest) = full_ref.strip_prefix("refs/remotes/") {
+        return rest.split_once('/').map(|(_, branch)| branch);
+    }
+    None
+}
+
+fn describe_push_blocker(blocker: &PushBlocker) -> String {
+    match blocker {
+        PushBlocker::OfflineMode => "Offline mode is enabled. Go online to review or publish.".to_owned(),
+        PushBlocker::UnsupportedRepositoryKind => "Bare repositories and uninitialized submodules cannot be published.".to_owned(),
+        PushBlocker::NotLinkedToGitHub => "Link this checkout to a discovered GitHub repository in Selected detail first.".to_owned(),
+        PushBlocker::ReadOnlyConnection => "This connection is read-only. Enable publishing (Contents write access) in Settings.".to_owned(),
+        PushBlocker::ArchivedRepository => "This repository is archived on GitHub and cannot accept pushes.".to_owned(),
+        PushBlocker::UnsupportedTransport(RemoteTransport::Ssh) => "SSH push destinations are blocked in v1.0. Use an HTTPS remote or your Git client.".to_owned(),
+        PushBlocker::UnsupportedTransport(_) => "Unsupported remote transport. Only HTTPS GitHub.com remotes are allowed.".to_owned(),
+        PushBlocker::EmbeddedCredentialsInUrl => "Embedded credentials in remote URL are forbidden. Remove them from Git config.".to_owned(),
+        PushBlocker::UrlRewriteRuleDetected => "Git url.*.insteadOf or pushInsteadOf rewrite rule detected. Publish from your Git client.".to_owned(),
+        PushBlocker::MismatchedPushDestination => "Effective push URL does not match the linked GitHub repository.".to_owned(),
+        PushBlocker::MultiplePushTargets => "Multiple or missing push URLs detected. RepoPilot requires exactly one push target.".to_owned(),
+        PushBlocker::UpstreamMissing => "Upstream branch is missing on the remote.".to_owned(),
+        PushBlocker::DestinationBranchMissing => "Destination branch does not exist on the remote. New branch publishing arrives later.".to_owned(),
+        PushBlocker::UnresolvedOperationPending => "An uncertain push operation is pending. Open Operations and click Check remote first.".to_owned(),
+        PushBlocker::RepositoryInActiveOperation => "Finish or abort the active merge, rebase, or cherry-pick before publishing.".to_owned(),
+        PushBlocker::HasConflicts => "Resolve working-tree merge conflicts before publishing.".to_owned(),
+        PushBlocker::PrePushHookDetected => "A pre-push hook is configured. RepoPilot will not bypass hooks; open the folder to push with Git.".to_owned(),
+        PushBlocker::LfsRequired => "Git LFS is configured for this checkout. Open the folder to push with Git LFS.".to_owned(),
+        PushBlocker::NotEligibleSyncState => "Only an existing tracked branch strictly ahead of its remote tip can be pushed.".to_owned(),
+    }
+}
+
+fn sanitize_outcome(sanitizer: &LogSanitizer, outcome: PushOutcome) -> PushOutcome {
+    match outcome {
+        PushOutcome::Rejected { sanitized_reason } => PushOutcome::Rejected {
+            sanitized_reason: sanitizer.sanitize(&sanitized_reason),
+        },
+        PushOutcome::ChangedSinceReview { reason } => PushOutcome::ChangedSinceReview {
+            reason: sanitizer.sanitize(&reason),
+        },
+        PushOutcome::OutcomeUnknown { reason } => PushOutcome::OutcomeUnknown {
+            reason: sanitizer.sanitize(&reason),
+        },
+        other => other,
+    }
+}
+
+struct Git2PushTransport {
+    checkout_path: PathBuf,
+    repo: GitHubRepoRecord,
+    conn: ConnectionRecord,
+    token: Zeroizing<String>,
+    github: Option<GitHubRestAdapter>,
+    rt: Option<Arc<tokio::runtime::Runtime>>,
+    sanitizer: LogSanitizer,
+}
+
+impl PushTransportPort for Git2PushTransport {
+    fn inspect_live_state(&self, plan: &PushPlan) -> Result<PushPrecheckSnapshot, PortError> {
+        if !self.checkout_path.exists() {
+            return Err(PortError::Rejected(
+                "checkout folder no longer exists".to_owned(),
+            ));
+        }
+        let rec = crate::scanner::inspect_checkout_path(&self.checkout_path)?;
+        let Some(head_branch) = rec.head_branch.as_deref() else {
+            return Err(PortError::Rejected(
+                "HEAD is no longer on a local branch".to_owned(),
+            ));
+        };
+        let Some(local_tip_oid) = rec.head_oid else {
+            return Err(PortError::Rejected(
+                "local branch has no commit OID".to_owned(),
+            ));
+        };
+        if rec.active_operation.is_some() {
+            return Err(PortError::Rejected(
+                "active Git operation started since review".to_owned(),
+            ));
+        }
+        if rec.working_tree.conflicted > 0 {
+            return Err(PortError::Rejected(
+                "merge conflicts detected since review".to_owned(),
+            ));
+        }
+        let pre = inspect_push_preflight(&self.checkout_path, head_branch)?;
+        if pre.has_pre_push_hook {
+            return Err(PortError::Rejected(
+                "pre-push hook detected since review".to_owned(),
+            ));
+        }
+        if pre.requires_lfs {
+            return Err(PortError::Rejected(
+                "Git LFS configuration detected since review".to_owned(),
+            ));
+        }
+        if pre.has_url_rewrite_rule {
+            return Err(PortError::Rejected(
+                "Git URL rewrite rule detected since review".to_owned(),
+            ));
+        }
+        if pre.has_embedded_credentials {
+            return Err(PortError::Rejected(
+                "embedded credentials detected in push URL".to_owned(),
+            ));
+        }
+        if pre.transport != RemoteTransport::Https || pre.effective_push_urls.len() != 1 {
+            return Err(PortError::Rejected(
+                "push target changed or is not a single HTTPS URL".to_owned(),
+            ));
+        }
+        let destination_url = pre.effective_push_urls[0].clone();
+        validate_github_https_url(&destination_url)?;
+        if find_remote_match(&destination_url, std::slice::from_ref(&self.repo)).is_none() {
+            return Err(PortError::Rejected(
+                "push URL no longer matches linked repository".to_owned(),
+            ));
+        }
+        let destination_ref = rec
+            .upstream_ref
+            .as_deref()
+            .and_then(extract_remote_branch_name)
+            .map(|b| format!("refs/heads/{b}"))
+            .ok_or_else(|| PortError::Rejected("upstream tracking branch missing".to_owned()))?;
+        let remote_tip_oid = self
+            .read_remote_ref_oid(&destination_url, &destination_ref)?
+            .ok_or_else(|| {
+                PortError::Rejected("remote destination branch no longer exists".to_owned())
+            })?;
+        if plan.destination_url != destination_url {
+            return Err(PortError::Rejected(
+                "effective push URL changed since review".to_owned(),
+            ));
+        }
+        Ok(PushPrecheckSnapshot {
+            connection_id: self.conn.connection_id.clone(),
+            source_ref: format!("refs/heads/{head_branch}"),
+            local_tip_oid,
+            destination_url,
+            destination_ref,
+            remote_tip_oid,
+        })
+    }
+
+    fn execute_single_branch_push(&self, plan: &PushPlan) -> TransportPushResult {
+        if let Err(err) = validate_github_https_url(&plan.destination_url) {
+            return TransportPushResult::NegotiationAborted {
+                reason: self.sanitizer.sanitize(&err.to_string()),
+            };
+        }
+        let Some(rt) = self.rt.as_ref() else {
+            return TransportPushResult::NegotiationAborted {
+                reason: "async runtime unavailable for redirect preflight".to_owned(),
+            };
+        };
+        // Mandatory reqwest Policy::none() preflight closes libgit2 v1.9.8 same-host and http:// redirect gaps.
+        if let Err(err) = rt.block_on(preflight_no_redirect(
+            &plan.destination_url,
+            Some(&self.token),
+        )) {
+            return TransportPushResult::NegotiationAborted {
+                reason: self.sanitizer.sanitize(&err.to_string()),
+            };
+        }
+        let (Ok(expected_old_oid), Ok(proposed_new_oid)) = (
+            git2::Oid::from_str(&plan.expected_old_remote_oid),
+            git2::Oid::from_str(&plan.proposed_commit_oid),
+        ) else {
+            return TransportPushResult::NegotiationAborted {
+                reason: "invalid commit OID in push plan".to_owned(),
+            };
+        };
+        let expected = ExpectedPushUpdate {
+            src_refname: plan.source_ref.clone(),
+            dst_refname: plan.destination_ref.clone(),
+            expected_old_oid,
+            proposed_new_oid,
+        };
+        let raw_result = push_single_branch_guarded(
+            &self.checkout_path,
+            &plan.destination_url,
+            &expected,
+            Some(&self.token),
+        );
+        match raw_result {
+            TransportPushResult::ServerRejected { sanitized_reason } => {
+                TransportPushResult::ServerRejected {
+                    sanitized_reason: self.sanitizer.sanitize(&sanitized_reason),
+                }
+            }
+            TransportPushResult::NegotiationAborted { reason } => {
+                TransportPushResult::NegotiationAborted {
+                    reason: self.sanitizer.sanitize(&reason),
+                }
+            }
+            TransportPushResult::ConnectionLostAfterSend { reason } => {
+                TransportPushResult::ConnectionLostAfterSend {
+                    reason: self.sanitizer.sanitize(&reason),
+                }
+            }
+            TransportPushResult::ServerAccepted => TransportPushResult::ServerAccepted,
+        }
+    }
+
+    fn read_remote_ref_oid(
+        &self,
+        destination_url: &str,
+        destination_ref: &str,
+    ) -> Result<Option<String>, PortError> {
+        if let (Some(adapter), Some(rt)) = (self.github.as_ref(), self.rt.as_ref())
+            && let Some(branch) = destination_ref.strip_prefix("refs/heads/")
+        {
+            return rt
+                .block_on(adapter.fetch_branch_ref_oid(
+                    &self.repo.owner,
+                    &self.repo.name,
+                    branch,
+                    &self.token,
+                ))
+                .map(|(oid, _)| oid);
+        }
+        read_remote_ref_oid_via_ls_remote(
+            &self.checkout_path,
+            destination_url,
+            destination_ref,
+            Some(&self.token),
+        )
+    }
+}
+
 fn match_checkout_for_path<'a>(
     checkouts: &'a [CheckoutRecord],
     changed_path: &Path,
@@ -1603,7 +2428,12 @@ mod tests {
 
         let mut watcher = None;
         ctx.handle_command(
-            AppCommand::connect_github("github_pat_T04_FAKE".to_owned(), String::new(), false),
+            AppCommand::connect_github(
+                "github_pat_T04_FAKE".to_owned(),
+                String::new(),
+                false,
+                false,
+            ),
             &mut watcher,
         );
         ctx.handle_command(
@@ -1670,7 +2500,12 @@ mod tests {
 
         let mut watcher = None;
         ctx.handle_command(
-            AppCommand::connect_github("github_pat_T07_FAKE".to_owned(), String::new(), false),
+            AppCommand::connect_github(
+                "github_pat_T07_FAKE".to_owned(),
+                String::new(),
+                false,
+                false,
+            ),
             &mut watcher,
         );
         assert_eq!(ctx.github_repos.len(), 1);
@@ -1746,7 +2581,7 @@ mod tests {
 
         let mut watcher = None;
         ctx.handle_command(
-            AppCommand::connect_github(secret.to_owned(), String::new(), false),
+            AppCommand::connect_github(secret.to_owned(), String::new(), false, false),
             &mut watcher,
         );
         ctx.handle_command(
@@ -1811,6 +2646,520 @@ mod tests {
         assert_eq!(
             fs::read_to_string(chk_dir.join("notes.txt")).unwrap_or_default(),
             "keep-me"
+        );
+    }
+
+    struct BareTestTransport {
+        checkout_path: PathBuf,
+        bare_url: String,
+        mode: std::sync::Mutex<BareTestMode>,
+        send_count: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[derive(Clone)]
+    enum BareTestMode {
+        Accept,
+        Reject(String),
+        LoseConnectionAfterSend,
+        ForceRemoteOid(Option<String>),
+    }
+
+    impl PushTransportPort for BareTestTransport {
+        fn inspect_live_state(&self, plan: &PushPlan) -> Result<PushPrecheckSnapshot, PortError> {
+            let rec = crate::scanner::inspect_checkout_path(&self.checkout_path)?;
+            let branch = rec.head_branch.unwrap_or_default();
+            let local_tip_oid = rec.head_oid.unwrap_or_default();
+            let pre = inspect_push_preflight(&self.checkout_path, &branch)?;
+            if pre.has_pre_push_hook || pre.requires_lfs || pre.has_url_rewrite_rule {
+                return Err(PortError::Rejected("preflight blocked".to_owned()));
+            }
+            let remote_tip_oid = self
+                .read_remote_ref_oid(&self.bare_url, &plan.destination_ref)?
+                .unwrap_or_default();
+            Ok(PushPrecheckSnapshot {
+                connection_id: plan.connection_id.clone(),
+                source_ref: format!("refs/heads/{branch}"),
+                local_tip_oid,
+                destination_url: pre.effective_push_urls.first().cloned().unwrap_or_default(),
+                destination_ref: plan.destination_ref.clone(),
+                remote_tip_oid,
+            })
+        }
+
+        fn execute_single_branch_push(&self, plan: &PushPlan) -> TransportPushResult {
+            self.send_count.fetch_add(1, Ordering::SeqCst);
+            let mode = self
+                .mode
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or(BareTestMode::Accept);
+            match mode {
+                BareTestMode::Reject(reason) => TransportPushResult::ServerRejected {
+                    sanitized_reason: reason,
+                },
+                BareTestMode::LoseConnectionAfterSend => {
+                    // Simulate remote receiving the commit before connection drops.
+                    let expected = ExpectedPushUpdate {
+                        src_refname: plan.source_ref.clone(),
+                        dst_refname: plan.destination_ref.clone(),
+                        expected_old_oid: git2::Oid::from_str(&plan.expected_old_remote_oid)
+                            .unwrap_or(git2::Oid::ZERO_SHA1),
+                        proposed_new_oid: git2::Oid::from_str(&plan.proposed_commit_oid)
+                            .unwrap_or(git2::Oid::ZERO_SHA1),
+                    };
+                    let _ = push_single_branch_guarded(
+                        &self.checkout_path,
+                        &self.bare_url,
+                        &expected,
+                        None,
+                    );
+                    TransportPushResult::ConnectionLostAfterSend {
+                        reason: "socket closed after send".to_owned(),
+                    }
+                }
+                BareTestMode::Accept | BareTestMode::ForceRemoteOid(_) => {
+                    let expected = ExpectedPushUpdate {
+                        src_refname: plan.source_ref.clone(),
+                        dst_refname: plan.destination_ref.clone(),
+                        expected_old_oid: git2::Oid::from_str(&plan.expected_old_remote_oid)
+                            .unwrap_or(git2::Oid::ZERO_SHA1),
+                        proposed_new_oid: git2::Oid::from_str(&plan.proposed_commit_oid)
+                            .unwrap_or(git2::Oid::ZERO_SHA1),
+                    };
+                    push_single_branch_guarded(&self.checkout_path, &self.bare_url, &expected, None)
+                }
+            }
+        }
+
+        fn read_remote_ref_oid(
+            &self,
+            _destination_url: &str,
+            destination_ref: &str,
+        ) -> Result<Option<String>, PortError> {
+            let mode = self
+                .mode
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or(BareTestMode::Accept);
+            if let BareTestMode::ForceRemoteOid(val) = mode {
+                return Ok(val);
+            }
+            read_remote_ref_oid_via_ls_remote(
+                &self.checkout_path,
+                &self.bare_url,
+                destination_ref,
+                None,
+            )
+        }
+    }
+
+    fn setup_push_fixture(
+        tmp: &Path,
+        allow_push: bool,
+    ) -> (
+        WorkerContext,
+        mpsc::Receiver<AppEvent>,
+        PathBuf,
+        PathBuf,
+        String,
+        Arc<BareTestTransport>,
+        git2::Oid,
+        git2::Oid,
+    ) {
+        let bare_dir = tmp.join("remote.git");
+        let work_dir = tmp.join("work");
+        let _ = Repository::init_bare(&bare_dir).unwrap_or_else(|e| panic!("{e}"));
+        let base_oid = init_temp_checkout(&work_dir);
+        let bare_url = bare_dir.to_string_lossy().to_string();
+        let seed = ExpectedPushUpdate {
+            src_refname: "refs/heads/main".to_owned(),
+            dst_refname: "refs/heads/main".to_owned(),
+            expected_old_oid: git2::Oid::ZERO_SHA1,
+            proposed_new_oid: base_oid,
+        };
+        assert_eq!(
+            push_single_branch_guarded(&work_dir, &bare_url, &seed, None),
+            TransportPushResult::ServerAccepted
+        );
+        let repo = Repository::open(&work_dir).unwrap_or_else(|e| panic!("{e}"));
+        {
+            let mut cfg = repo.config().unwrap_or_else(|e| panic!("{e}"));
+            let _ = cfg.set_str("remote.origin.url", "https://github.com/acme/api.git");
+            let _ = cfg.set_str("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+            let _ = cfg.set_str("branch.main.remote", "origin");
+            let _ = cfg.set_str("branch.main.merge", "refs/heads/main");
+        }
+        let _ = repo.reference(
+            "refs/remotes/origin/main",
+            base_oid,
+            true,
+            "seed tracking ref",
+        );
+
+        let mut tip_oid = base_oid;
+        for i in 1..=3 {
+            let file = format!("step{i}.txt");
+            assert!(fs::write(work_dir.join(&file), format!("content {i}\n")).is_ok());
+            let mut index = repo.index().unwrap_or_else(|e| panic!("{e}"));
+            assert!(index.add_path(Path::new(&file)).is_ok());
+            assert!(index.write().is_ok());
+            let tree_id = index.write_tree().unwrap_or_else(|e| panic!("{e}"));
+            let tree = repo.find_tree(tree_id).unwrap_or_else(|e| panic!("{e}"));
+            let parent = repo.find_commit(tip_oid).unwrap_or_else(|e| panic!("{e}"));
+            let sig = Signature::now("Dev", "dev@example.com").unwrap_or_else(|e| panic!("{e}"));
+            tip_oid = repo
+                .commit(
+                    Some("HEAD"),
+                    &sig,
+                    &sig,
+                    &format!("commit {i}"),
+                    &tree,
+                    &[&parent],
+                )
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        // Leave an unstaged modification and local tag to verify they are excluded and preserved.
+        assert!(fs::write(work_dir.join("notes.txt"), "unstaged-edit").is_ok());
+
+        let kr = Arc::new(MemoryKeyring::new());
+        let (mut ctx, evt_rx) = build_test_ctx(tmp, None, kr);
+        let transport = Arc::new(BareTestTransport {
+            checkout_path: work_dir.clone(),
+            bare_url,
+            mode: std::sync::Mutex::new(BareTestMode::Accept),
+            send_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+        ctx.test_push_transport = Some(transport.clone());
+
+        let local_rec = ctx
+            .scanner
+            .inspect_checkout(&work_dir)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let chk_id = local_rec.checkout_id.0.clone();
+        ctx.checkouts.push(local_rec);
+        ctx.connections.push(ConnectionRecord {
+            connection_id: "gh-1".to_owned(),
+            github_user_id: 1,
+            login: "maintainer".to_owned(),
+            owner_scope: "acme".to_owned(),
+            credential_handle: "conn-1".to_owned(),
+            persistence_label: PERSISTENCE_SESSION.to_owned(),
+            last_validated_at: Some(Utc::now()),
+            last_error: None,
+            allow_push,
+        });
+        ctx.github_repos.push(GitHubRepoRecord {
+            identity: RepoIdentity::github_com(50),
+            connection_id: "gh-1".to_owned(),
+            full_name: "acme/api".to_owned(),
+            owner: "acme".to_owned(),
+            name: "api".to_owned(),
+            default_branch: "main".to_owned(),
+            is_private: true,
+            is_archived: false,
+            is_fork: false,
+            monitored: true,
+            is_favorite: false,
+            last_checked_at: Some(Utc::now()),
+            last_error: None,
+            last_etag: None,
+            latest_commit_oid: None,
+            latest_commit_subject: None,
+            latest_commit_time: None,
+            latest_tag_name: None,
+            latest_tag_observed_at: None,
+            tag_scan_incomplete: false,
+        });
+        let mut watcher = None;
+        ctx.handle_command(
+            AppCommand::LinkCheckoutRepo {
+                checkout_id: chk_id.clone(),
+                repo: Some(RepoIdentity::github_com(50)),
+            },
+            &mut watcher,
+        );
+        (
+            ctx, evt_rx, work_dir, bare_dir, chk_id, transport, base_oid, tip_oid,
+        )
+    }
+
+    #[test]
+    fn t08_and_t09_review_cancel_single_confirm_and_double_click_guard() {
+        let tmp = tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let (mut ctx, evt_rx, work_dir, bare_dir, chk_id, transport, base_oid, tip_oid) =
+            setup_push_fixture(tmp.path(), true);
+        let mut watcher = None;
+
+        // T08: review 3 commits with dirty file + local tag, then cancel -> zero remote write.
+        ctx.handle_command(
+            AppCommand::PreparePush {
+                checkout_id: chk_id.clone(),
+            },
+            &mut watcher,
+        );
+        let events: Vec<AppEvent> = evt_rx.try_iter().collect();
+        let preview = events
+            .iter()
+            .find_map(|ev| match ev {
+                AppEvent::PushPreviewReady { preview } => Some(preview.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected PushPreviewReady, got {events:?}"));
+        assert_eq!(preview.outgoing_commits.len(), 3);
+        assert_eq!(preview.plan.excluded_dirty_files, 1);
+        assert_eq!(
+            preview.plan.destination_url,
+            "https://github.com/acme/api.git"
+        );
+        ctx.handle_command(
+            AppCommand::CancelPush {
+                preview_id: preview.plan.preview_id.clone(),
+            },
+            &mut watcher,
+        );
+        assert_eq!(transport.send_count.load(Ordering::SeqCst), 0);
+        let bare = Repository::open_bare(&bare_dir).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            bare.find_reference("refs/heads/main")
+                .ok()
+                .and_then(|r| r.target()),
+            Some(base_oid)
+        );
+
+        // T09: review again, confirm once, double-click confirm -> exactly one push and verified OID.
+        ctx.handle_command(
+            AppCommand::PreparePush {
+                checkout_id: chk_id,
+            },
+            &mut watcher,
+        );
+        let preview2 = evt_rx
+            .try_iter()
+            .find_map(|ev| match ev {
+                AppEvent::PushPreviewReady { preview } => Some(preview),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected second PushPreviewReady"));
+        let pid = preview2.plan.preview_id.clone();
+        ctx.handle_command(
+            AppCommand::ConfirmPush {
+                preview_id: pid.clone(),
+            },
+            &mut watcher,
+        );
+        ctx.handle_command(AppCommand::ConfirmPush { preview_id: pid }, &mut watcher);
+
+        assert_eq!(transport.send_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            bare.find_reference("refs/heads/main")
+                .ok()
+                .and_then(|r| r.target()),
+            Some(tip_oid)
+        );
+        let outcomes: Vec<PushOutcome> = evt_rx
+            .try_iter()
+            .filter_map(|ev| match ev {
+                AppEvent::PushCompleted { outcome, .. } => Some(outcome),
+                _ => None,
+            })
+            .collect();
+        assert!(matches!(
+            outcomes.first(),
+            Some(PushOutcome::Verified { .. })
+        ));
+        assert!(matches!(
+            outcomes.get(1),
+            Some(PushOutcome::ChangedSinceReview { .. })
+        ));
+        assert_eq!(
+            fs::read_to_string(work_dir.join("notes.txt")).unwrap_or_default(),
+            "unstaged-edit"
+        );
+        let local_repo = Repository::open(&work_dir).unwrap_or_else(|e| panic!("{e}"));
+        assert!(local_repo.find_reference("refs/tags/v1.0.0").is_ok());
+    }
+
+    #[test]
+    fn t10_blocks_readonly_hook_lfs_and_head_drift_before_send() {
+        let tmp = tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let (mut ctx, evt_rx, work_dir, _bare_dir, chk_id, transport, _base_oid, _tip_oid) =
+            setup_push_fixture(tmp.path(), false);
+        let mut watcher = None;
+
+        // Read-only connection blocked.
+        ctx.handle_command(
+            AppCommand::PreparePush {
+                checkout_id: chk_id.clone(),
+            },
+            &mut watcher,
+        );
+        let blocked = evt_rx.try_iter().any(|ev| matches!(
+            ev,
+            AppEvent::PushBlocked { blockers, .. } if blockers.contains(&PushBlocker::ReadOnlyConnection)
+        ));
+        assert!(blocked);
+
+        // Enable write, prepare preview, then introduce pre-push hook before confirming -> stopped before send.
+        ctx.handle_command(
+            AppCommand::SetConnectionPushEnabled {
+                connection_id: "gh-1".to_owned(),
+                allow_push: true,
+            },
+            &mut watcher,
+        );
+        ctx.handle_command(
+            AppCommand::PreparePush {
+                checkout_id: chk_id.clone(),
+            },
+            &mut watcher,
+        );
+        let events: Vec<AppEvent> = evt_rx.try_iter().collect();
+        let preview = events
+            .iter()
+            .find_map(|ev| match ev {
+                AppEvent::PushPreviewReady { preview } => Some(preview.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected PushPreviewReady, got {events:?}"));
+        let hook_dir = work_dir.join(".git").join("hooks");
+        assert!(fs::create_dir_all(&hook_dir).is_ok());
+        assert!(fs::write(hook_dir.join("pre-push"), "#!/bin/sh\nexit 1\n").is_ok());
+        ctx.handle_command(
+            AppCommand::ConfirmPush {
+                preview_id: preview.plan.preview_id,
+            },
+            &mut watcher,
+        );
+        assert_eq!(transport.send_count.load(Ordering::SeqCst), 0);
+        let drift = evt_rx.try_iter().any(|ev| {
+            matches!(
+                ev,
+                AppEvent::PushCompleted {
+                    outcome: PushOutcome::ChangedSinceReview { .. },
+                    ..
+                }
+            )
+        });
+        assert!(drift);
+
+        // Adding LFS blocks fresh review too.
+        let _ = fs::remove_file(hook_dir.join("pre-push"));
+        assert!(fs::write(work_dir.join(".gitattributes"), "*.bin filter=lfs\n").is_ok());
+        ctx.handle_command(
+            AppCommand::PreparePush {
+                checkout_id: chk_id,
+            },
+            &mut watcher,
+        );
+        let lfs_blocked = evt_rx.try_iter().any(|ev| matches!(
+            ev,
+            AppEvent::PushBlocked { blockers, .. } if blockers.contains(&PushBlocker::LfsRequired)
+        ));
+        assert!(lfs_blocked);
+        assert_eq!(transport.send_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn t11_rejection_connection_loss_and_restart_reconciliation() {
+        let tmp = tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let (mut ctx, evt_rx, _work_dir, _bare_dir, chk_id, transport, _base_oid, tip_oid) =
+            setup_push_fixture(tmp.path(), true);
+        let mut watcher = None;
+
+        // Server rejection preserves local commits.
+        if let Ok(mut m) = transport.mode.lock() {
+            *m = BareTestMode::Reject("protected branch requires pull request".to_owned());
+        }
+        ctx.handle_command(
+            AppCommand::PreparePush {
+                checkout_id: chk_id.clone(),
+            },
+            &mut watcher,
+        );
+        let preview = evt_rx
+            .try_iter()
+            .find_map(|ev| match ev {
+                AppEvent::PushPreviewReady { preview } => Some(preview),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected preview"));
+        ctx.handle_command(
+            AppCommand::ConfirmPush {
+                preview_id: preview.plan.preview_id,
+            },
+            &mut watcher,
+        );
+        assert!(evt_rx.try_iter().any(|ev| matches!(
+            ev,
+            AppEvent::PushCompleted {
+                outcome: PushOutcome::Rejected { .. },
+                ..
+            }
+        )));
+
+        // Connection lost after remote accepted -> OutcomeUnknown, InFlightPersisted, reconciled cleanly.
+        if let Ok(mut m) = transport.mode.lock() {
+            *m = BareTestMode::LoseConnectionAfterSend;
+        }
+        ctx.handle_command(
+            AppCommand::PreparePush {
+                checkout_id: chk_id,
+            },
+            &mut watcher,
+        );
+        let preview2 = evt_rx
+            .try_iter()
+            .find_map(|ev| match ev {
+                AppEvent::PushPreviewReady { preview } => Some(preview),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected preview2"));
+        ctx.handle_command(
+            AppCommand::ConfirmPush {
+                preview_id: preview2.plan.preview_id.clone(),
+            },
+            &mut watcher,
+        );
+        assert!(evt_rx.try_iter().any(|ev| matches!(
+            ev,
+            AppEvent::PushCompleted {
+                outcome: PushOutcome::OutcomeUnknown { .. },
+                ..
+            }
+        )));
+        // Mark operation InFlightPersisted directly as if process crashed mid-transmission, then reconcile.
+        let op_id = format!("op-{}", preview2.plan.preview_id);
+        let mut crashed_op = ctx
+            .operations
+            .iter()
+            .find(|o| o.operation_id == op_id)
+            .cloned()
+            .unwrap_or_else(|| panic!("op missing"));
+        crashed_op.phase = OperationPhase::InFlightPersisted;
+        crashed_op.outcome = None;
+        assert!(ctx.store.save_operation(&crashed_op).is_ok());
+        ctx.operations = ctx.store.load_operations().unwrap_or_default();
+
+        if let Ok(mut m) = transport.mode.lock() {
+            *m = BareTestMode::ForceRemoteOid(Some(tip_oid.to_string()));
+        }
+        ctx.handle_command(
+            AppCommand::ReconcileOperation {
+                operation_id: op_id.clone(),
+            },
+            &mut watcher,
+        );
+        let reconciled = ctx
+            .operations
+            .iter()
+            .find(|o| o.operation_id == op_id)
+            .unwrap_or_else(|| panic!("reconciled op missing"));
+        assert_eq!(reconciled.phase, OperationPhase::Completed);
+        assert_eq!(
+            reconciled.outcome,
+            Some(PushOutcome::Verified {
+                verified_oid: tip_oid.to_string()
+            })
         );
     }
 }

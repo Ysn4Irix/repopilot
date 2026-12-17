@@ -3,14 +3,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use chrono::{TimeZone, Utc};
 use git2::{
-    AutotagOption, Cred, FetchOptions, FetchPrune, Oid, PushOptions, RemoteCallbacks,
-    RemoteRedirect, Repository, RepositoryState, StatusOptions,
+    AutotagOption, Cred, DiffFormat, DiffOptions, Direction, FetchOptions, FetchPrune, Oid,
+    PushOptions, RemoteCallbacks, RemoteRedirect, Repository, RepositoryState, Sort, StatusOptions,
 };
 use repopilot_app::ports::{PortError, TransportPushResult};
 use repopilot_domain::identity::{RemoteTransport, normalize_github_remote};
+use repopilot_domain::push::{OutgoingCommit, PushChangedFile, PushFileDiff};
 use repopilot_domain::sync::WorkingTreeCounts;
+use reqwest::header::AUTHORIZATION;
+use reqwest::redirect;
 use sha2::{Digest, Sha256};
+
+const MAX_DIFF_BYTES: usize = 65_536;
+const MAX_DIFF_LINES: usize = 400;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalInspection {
@@ -297,9 +304,14 @@ fn detect_lfs_requirement(workdir: &Path, cfg: &git2::Config) -> bool {
     if workdir.join(".lfsconfig").is_file() {
         return true;
     }
-    cfg.entries(Some("lfs.*"))
-        .ok()
-        .is_some_and(|mut e| e.next().is_some())
+    // Check only repository-local lfs.* config so global Git for Windows defaults
+    // do not falsely block non-LFS repositories.
+    if let Ok(local) = cfg.open_level(git2::ConfigLevel::Local)
+        && let Ok(mut entries) = local.entries(Some("lfs.*"))
+    {
+        return entries.next().is_some();
+    }
+    false
 }
 
 /// Evaluates libgit2 push negotiation updates before any pack bytes are transmitted.
@@ -488,6 +500,287 @@ pub fn fetch_comparison_ref(
         .find_reference(&tracking_ref)
         .ok()
         .and_then(|r| r.target().map(|o| o.to_string())))
+}
+
+/// Preflights the smart-HTTP receive-pack endpoint with redirects disabled to close libgit2's
+/// same-host and http:// downgrade redirect gaps before any push bytes are sent (SEC-03, M0-06).
+pub async fn preflight_no_redirect(
+    remote_url: &str,
+    https_token: Option<&str>,
+) -> Result<(), PortError> {
+    let trimmed = remote_url.trim_end_matches('/');
+    let probe_url = format!("{trimmed}/info/refs?service=git-receive-pack");
+    let client = reqwest::Client::builder()
+        .redirect(redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| PortError::Network(e.to_string()))?;
+    let mut req = client.get(&probe_url);
+    if let Some(tok) = https_token
+        && !tok.trim().is_empty()
+    {
+        req = req.header(AUTHORIZATION, format!("Bearer {}", tok.trim()));
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| PortError::Network(e.to_string()))?;
+    let status = resp.status();
+    if status.is_redirection() {
+        return Err(PortError::Rejected(format!(
+            "unexpected redirect ({status}) rejected by preflight before push"
+        )));
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(PortError::Rejected(
+            "authentication failed (401) during push preflight".to_owned(),
+        ));
+    }
+    if status == reqwest::StatusCode::FORBIDDEN {
+        return Err(PortError::Rejected(
+            "permission denied (403) during push preflight".to_owned(),
+        ));
+    }
+    if !status.is_success() {
+        return Err(PortError::Network(format!(
+            "push preflight returned unexpected status {status}"
+        )));
+    }
+    Ok(())
+}
+
+/// Reads the live remote OID for an exact ref via libgit2 `ls-remote` (read-only).
+pub fn read_remote_ref_oid_via_ls_remote(
+    repo_path: &Path,
+    remote_url: &str,
+    dst_ref: &str,
+    https_token: Option<&str>,
+) -> Result<Option<String>, PortError> {
+    let repo = Repository::open(repo_path).map_err(|e| PortError::Git(e.message().to_owned()))?;
+    let mut remote = repo
+        .remote_anonymous(remote_url)
+        .map_err(|e| PortError::Git(e.message().to_owned()))?;
+    let token_owned = https_token.map(str::to_owned);
+    let mut callbacks = RemoteCallbacks::new();
+    callbacks.credentials(move |_url, _username, allowed| {
+        if allowed.is_user_pass_plaintext()
+            && let Some(token) = &token_owned
+        {
+            return Cred::userpass_plaintext("x-access-token", token);
+        }
+        Err(git2::Error::from_str(
+            "credentials required for remote ref check",
+        ))
+    });
+    let conn = remote
+        .connect_auth(Direction::Fetch, Some(callbacks), None)
+        .map_err(|e| PortError::Git(e.message().to_owned()))?;
+    let heads = conn
+        .list()
+        .map_err(|e| PortError::Git(e.message().to_owned()))?;
+    Ok(heads
+        .iter()
+        .find(|h| h.name() == dst_ref)
+        .map(|h| h.oid().to_string()))
+}
+
+/// Collects outgoing commits and changed-file summary for an immutable push preview (PUSH-03).
+pub fn collect_push_preview_details(
+    repo_path: &Path,
+    old_oid_hex: &str,
+    new_oid_hex: &str,
+) -> Result<(Vec<OutgoingCommit>, Vec<PushChangedFile>), PortError> {
+    let repo = Repository::open(repo_path).map_err(|e| PortError::Git(e.message().to_owned()))?;
+    let old_oid = Oid::from_str(old_oid_hex).map_err(|e| PortError::Git(e.message().to_owned()))?;
+    let new_oid = Oid::from_str(new_oid_hex).map_err(|e| PortError::Git(e.message().to_owned()))?;
+
+    let mut walk = repo
+        .revwalk()
+        .map_err(|e| PortError::Git(e.message().to_owned()))?;
+    walk.set_sorting(Sort::TOPOLOGICAL | Sort::TIME)
+        .map_err(|e| PortError::Git(e.message().to_owned()))?;
+    walk.push(new_oid)
+        .map_err(|e| PortError::Git(e.message().to_owned()))?;
+    walk.hide(old_oid)
+        .map_err(|e| PortError::Git(e.message().to_owned()))?;
+
+    let mut commits = Vec::new();
+    for item in walk {
+        let oid = item.map_err(|e| PortError::Git(e.message().to_owned()))?;
+        let commit = repo
+            .find_commit(oid)
+            .map_err(|e| PortError::Git(e.message().to_owned()))?;
+        let oid_str = oid.to_string();
+        let short_oid = oid_str.chars().take(7).collect();
+        let subject = commit.summary().ok().flatten().unwrap_or("").to_owned();
+        let author = commit.author().name().unwrap_or("unknown").to_owned();
+        let committed_at = Utc
+            .timestamp_opt(commit.time().seconds(), 0)
+            .single()
+            .unwrap_or_else(Utc::now);
+        commits.push(OutgoingCommit {
+            oid: oid_str,
+            short_oid,
+            subject,
+            author,
+            committed_at,
+        });
+    }
+
+    let old_tree = repo
+        .find_commit(old_oid)
+        .and_then(|c| c.tree())
+        .map_err(|e| PortError::Git(e.message().to_owned()))?;
+    let new_tree = repo
+        .find_commit(new_oid)
+        .and_then(|c| c.tree())
+        .map_err(|e| PortError::Git(e.message().to_owned()))?;
+    let diff = repo
+        .diff_tree_to_tree(Some(&old_tree), Some(&new_tree), None)
+        .map_err(|e| PortError::Git(e.message().to_owned()))?;
+
+    let mut files_by_idx = Vec::with_capacity(diff.deltas().len());
+    for delta in diff.deltas() {
+        let path = delta
+            .new_file()
+            .path()
+            .or_else(|| delta.old_file().path())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        let status = format!("{:?}", delta.status());
+        let is_binary = delta.new_file().is_binary() || delta.old_file().is_binary();
+        files_by_idx.push(PushChangedFile {
+            path,
+            status,
+            additions: 0,
+            deletions: 0,
+            is_binary,
+        });
+    }
+
+    let mut path_index: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, file) in files_by_idx.iter().enumerate() {
+        path_index.insert(file.path.clone(), idx);
+    }
+
+    let files_cell = std::cell::RefCell::new(files_by_idx);
+    let _ = diff.foreach(
+        &mut |_delta, _progress| true,
+        Some(&mut |delta, _binary| {
+            let p = delta
+                .new_file()
+                .path()
+                .or_else(|| delta.old_file().path())
+                .map(|v| v.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if let Some(&idx) = path_index.get(&p) {
+                files_cell.borrow_mut()[idx].is_binary = true;
+            }
+            true
+        }),
+        None,
+        Some(&mut |delta, _hunk, line| {
+            let p = delta
+                .new_file()
+                .path()
+                .or_else(|| delta.old_file().path())
+                .map(|v| v.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if let Some(&idx) = path_index.get(&p) {
+                let mut files = files_cell.borrow_mut();
+                match line.origin() {
+                    '+' => files[idx].additions += 1,
+                    '-' => files[idx].deletions += 1,
+                    _ => {}
+                }
+            }
+            true
+        }),
+    );
+
+    Ok((commits, files_cell.into_inner()))
+}
+
+/// Computes an on-demand bounded diff for one file between the reviewed remote and local tips.
+pub fn read_push_file_diff(
+    repo_path: &Path,
+    old_oid_hex: &str,
+    new_oid_hex: &str,
+    file_path: &str,
+) -> Result<PushFileDiff, PortError> {
+    let repo = Repository::open(repo_path).map_err(|e| PortError::Git(e.message().to_owned()))?;
+    let old_oid = Oid::from_str(old_oid_hex).map_err(|e| PortError::Git(e.message().to_owned()))?;
+    let new_oid = Oid::from_str(new_oid_hex).map_err(|e| PortError::Git(e.message().to_owned()))?;
+    let old_tree = repo
+        .find_commit(old_oid)
+        .and_then(|c| c.tree())
+        .map_err(|e| PortError::Git(e.message().to_owned()))?;
+    let new_tree = repo
+        .find_commit(new_oid)
+        .and_then(|c| c.tree())
+        .map_err(|e| PortError::Git(e.message().to_owned()))?;
+
+    let mut opts = DiffOptions::new();
+    opts.pathspec(file_path);
+    let diff = repo
+        .diff_tree_to_tree(Some(&old_tree), Some(&new_tree), Some(&mut opts))
+        .map_err(|e| PortError::Git(e.message().to_owned()))?;
+
+    let is_binary = diff
+        .deltas()
+        .any(|d| d.new_file().is_binary() || d.old_file().is_binary());
+    if is_binary {
+        return Ok(PushFileDiff {
+            path: file_path.to_owned(),
+            text: String::new(),
+            is_binary: true,
+            truncated: false,
+        });
+    }
+
+    let mut out = String::new();
+    let mut lines = 0usize;
+    let mut truncated = false;
+    let _ = diff.print(DiffFormat::Patch, |_delta, _hunk, line| {
+        if truncated {
+            return false;
+        }
+        let chunk = String::from_utf8_lossy(line.content());
+        if out.len() + chunk.len() + 1 > MAX_DIFF_BYTES || lines >= MAX_DIFF_LINES {
+            truncated = true;
+            return false;
+        }
+        let origin = line.origin();
+        if matches!(origin, '+' | '-' | ' ') {
+            out.push(origin);
+        }
+        out.push_str(&chunk);
+        lines += 1;
+        true
+    });
+
+    Ok(PushFileDiff {
+        path: file_path.to_owned(),
+        text: out,
+        is_binary: false,
+        truncated,
+    })
+}
+
+/// Checks whether `ancestor_hex` is an ancestor of (or equal to) `descendant_hex` locally.
+pub fn is_fast_forward_ancestor(
+    repo_path: &Path,
+    ancestor_hex: &str,
+    descendant_hex: &str,
+) -> Result<bool, PortError> {
+    if ancestor_hex == descendant_hex {
+        return Ok(true);
+    }
+    let repo = Repository::open(repo_path).map_err(|e| PortError::Git(e.message().to_owned()))?;
+    let anc = Oid::from_str(ancestor_hex).map_err(|e| PortError::Git(e.message().to_owned()))?;
+    let desc = Oid::from_str(descendant_hex).map_err(|e| PortError::Git(e.message().to_owned()))?;
+    repo.graph_descendant_of(desc, anc)
+        .map_err(|e| PortError::Git(e.message().to_owned()))
 }
 
 /// Hashes refs (excluding remote tracking refs) and working-tree files for invariant checks.
@@ -820,6 +1113,7 @@ mod tests {
             while std::time::Instant::now() < deadline {
                 if let Ok((mut s, _)) = redir_listener.accept() {
                     redir_hit_thread.store(true, Ordering::SeqCst);
+                    let _ = s.set_nonblocking(false);
                     let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
                     let mut buf = [0u8; 2048];
                     let _ = s.read(&mut buf);
@@ -830,6 +1124,8 @@ mod tests {
                         target_addr.port()
                     );
                     let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                    let _ = s.shutdown(std::net::Shutdown::Write);
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -862,5 +1158,79 @@ mod tests {
             msg.contains("redirect") || msg.contains("302"),
             "expected redirect error after hitting 302 server, got: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn preflight_rejects_same_host_and_http_downgrade_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+            panic!("bind failed");
+        };
+        let Ok(addr) = listener.local_addr() else {
+            panic!("addr failed");
+        };
+        let same_host_target =
+            format!("http://{addr}/other.git/info/refs?service=git-receive-pack");
+        let downgrade_target =
+            "http://github.com/acme/api.git/info/refs?service=git-receive-pack".to_owned();
+        tokio::spawn(async move {
+            for loc in [same_host_target, downgrade_target] {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let raw = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(raw.as_bytes()).await;
+            }
+        });
+
+        let url = format!("http://{addr}/repo.git");
+        let same_host = preflight_no_redirect(&url, Some("tok")).await;
+        assert!(
+            matches!(same_host, Err(PortError::Rejected(ref msg)) if msg.contains("redirect")),
+            "same_host={same_host:?}"
+        );
+        let downgrade = preflight_no_redirect(&url, Some("tok")).await;
+        assert!(
+            matches!(downgrade, Err(PortError::Rejected(ref msg)) if msg.contains("redirect")),
+            "downgrade={downgrade:?}"
+        );
+    }
+
+    #[test]
+    fn collects_outgoing_commits_and_bounded_file_diff() {
+        let Ok(tmp) = tempdir() else {
+            panic!("tempdir failed");
+        };
+        let (repo, base_oid) = init_repo_with_commit(tmp.path(), "app.txt", "line1\n");
+        let tip_oid = add_commit(&repo, tmp.path(), "app.txt", "line1\nline2\n", "add line2");
+
+        let Ok((commits, files)) =
+            collect_push_preview_details(tmp.path(), &base_oid.to_string(), &tip_oid.to_string())
+        else {
+            panic!("preview details failed");
+        };
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].subject, "add line2");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "app.txt");
+        assert_eq!(files[0].additions, 1);
+
+        let Ok(diff) = read_push_file_diff(
+            tmp.path(),
+            &base_oid.to_string(),
+            &tip_oid.to_string(),
+            "app.txt",
+        ) else {
+            panic!("diff failed");
+        };
+        assert!(!diff.is_binary);
+        assert!(!diff.truncated);
+        assert!(diff.text.contains("+line2"));
     }
 }

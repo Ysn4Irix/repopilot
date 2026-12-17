@@ -19,6 +19,10 @@ impl PushCoordinator {
         self.pending_previews.insert(plan.preview_id.clone(), plan);
     }
 
+    pub fn get_preview(&self, preview_id: &str) -> Option<&PushPlan> {
+        self.pending_previews.get(preview_id)
+    }
+
     pub fn cancel_preview(&mut self, preview_id: &str) -> Option<PushOutcome> {
         self.pending_previews
             .remove(preview_id)

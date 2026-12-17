@@ -4,6 +4,9 @@ use repopilot_domain::activity::ActivityEvent;
 use repopilot_domain::checkout::{AppPreferences, ChangedFile, CheckoutRecord, ScanError};
 use repopilot_domain::identity::RepoIdentity;
 use repopilot_domain::monitoring::{ConnectionRecord, GitHubRepoRecord, SourceSyncState};
+use repopilot_domain::push::{
+    OperationRecord, PushBlocker, PushFileDiff, PushOutcome, PushReviewPreview,
+};
 use zeroize::Zeroizing;
 
 pub enum AppCommand {
@@ -34,9 +37,30 @@ pub enum AppCommand {
         token: Zeroizing<String>,
         owner_scope: String,
         allow_session_fallback: bool,
+        allow_push: bool,
+    },
+    SetConnectionPushEnabled {
+        connection_id: String,
+        allow_push: bool,
     },
     DisconnectConnection {
         connection_id: String,
+    },
+    PreparePush {
+        checkout_id: String,
+    },
+    ConfirmPush {
+        preview_id: String,
+    },
+    CancelPush {
+        preview_id: String,
+    },
+    LoadPushFileDiff {
+        preview_id: String,
+        path: String,
+    },
+    ReconcileOperation {
+        operation_id: String,
     },
     RefreshGitHubAll,
     RefreshGitHubRepo {
@@ -70,11 +94,13 @@ impl AppCommand {
         token: String,
         owner_scope: String,
         allow_session_fallback: bool,
+        allow_push: bool,
     ) -> Self {
         Self::ConnectGitHub {
             token: Zeroizing::new(token),
             owner_scope,
             allow_session_fallback,
+            allow_push,
         }
     }
 }
@@ -85,12 +111,43 @@ impl fmt::Debug for AppCommand {
             Self::ConnectGitHub {
                 owner_scope,
                 allow_session_fallback,
+                allow_push,
                 ..
             } => f
                 .debug_struct("ConnectGitHub")
                 .field("token", &"[REDACTED]")
                 .field("owner_scope", owner_scope)
                 .field("allow_session_fallback", allow_session_fallback)
+                .field("allow_push", allow_push)
+                .finish(),
+            Self::SetConnectionPushEnabled {
+                connection_id,
+                allow_push,
+            } => f
+                .debug_struct("SetConnectionPushEnabled")
+                .field("connection_id", connection_id)
+                .field("allow_push", allow_push)
+                .finish(),
+            Self::PreparePush { checkout_id } => f
+                .debug_struct("PreparePush")
+                .field("checkout_id", checkout_id)
+                .finish(),
+            Self::ConfirmPush { preview_id } => f
+                .debug_struct("ConfirmPush")
+                .field("preview_id", preview_id)
+                .finish(),
+            Self::CancelPush { preview_id } => f
+                .debug_struct("CancelPush")
+                .field("preview_id", preview_id)
+                .finish(),
+            Self::LoadPushFileDiff { preview_id, path } => f
+                .debug_struct("LoadPushFileDiff")
+                .field("preview_id", preview_id)
+                .field("path", path)
+                .finish(),
+            Self::ReconcileOperation { operation_id } => f
+                .debug_struct("ReconcileOperation")
+                .field("operation_id", operation_id)
                 .finish(),
             Self::LoadCached => f.write_str("LoadCached"),
             Self::ScanRoots { roots, .. } => {
@@ -161,6 +218,7 @@ pub enum AppEvent {
         github_repos: Vec<GitHubRepoRecord>,
         activity_events: Vec<ActivityEvent>,
         sync_states: Vec<SourceSyncState>,
+        operations: Vec<OperationRecord>,
         offline: bool,
         background_paused: bool,
     },
@@ -195,6 +253,28 @@ pub enum AppEvent {
     },
     CheckoutsReplaced {
         checkouts: Vec<CheckoutRecord>,
+    },
+    PushPreviewReady {
+        preview: PushReviewPreview,
+    },
+    PushBlocked {
+        checkout_id: String,
+        blockers: Vec<PushBlocker>,
+        reasons: Vec<String>,
+        github_url: Option<String>,
+        folder_path: String,
+    },
+    PushFileDiffLoaded {
+        preview_id: String,
+        diff: PushFileDiff,
+    },
+    PushCompleted {
+        preview_id: String,
+        outcome: PushOutcome,
+        operation: Option<OperationRecord>,
+    },
+    OperationsUpdated {
+        operations: Vec<OperationRecord>,
     },
     DataCleared,
     StatusNotice(String),

@@ -2,7 +2,8 @@
 
 pub const APP_NAME: &str = "RepoPilot";
 pub const WINDOW_TITLE: &str = "RepoPilot";
-pub const M2_BANNER: &str = "Monitoring (M2) · Publishing disabled until M3 transport gate";
+pub const M2_BANNER: &str =
+    "Safe publishing (M3) · Single tracked HTTPS branch · Live GitHub sandbox test pending";
 pub const PLATFORM_LABEL: &str = "Windows 11 x64";
 
 pub const NAV_DASHBOARD: &str = "Dashboard";
@@ -151,7 +152,47 @@ pub const SETTINGS_SECURITY: &str = "Credentials and privacy";
 pub const SETTINGS_SECURITY_BODY: &str = "Tokens live only in Windows Credential Manager via keyring (or optional session-only memory). Cached private repo names and commit subjects in redb are unencrypted and scoped to your OS account. Telemetry is off by default.";
 pub const SETTINGS_CLEAR_DATA_NOTE: &str = "Clears cached inventory, observations, preferences, and stored credentials. Local checkout files and Git config are never touched.";
 pub const SETTINGS_PUBLISHING_GATE: &str = "Publishing transport gate";
-pub const SETTINGS_PUBLISHING_GATE_BODY: &str = "Live pushes remain disabled until M3 adds reqwest Policy::none() redirect preflight, WinHTTP bad-certificate tests, and disposable sandbox verification.";
+pub const SETTINGS_PUBLISHING_GATE_BODY: &str = "Every HTTPS push runs a reqwest Policy::none() redirect preflight (rejecting all 3xx including same-host redirects) and libgit2 push_negotiation OID verification. Live GitHub sandbox push and WinHTTP bad-certificate tests remain pending external verification.";
+pub const SETTINGS_ALLOW_PUSH_CHECKBOX: &str =
+    "Allow publishing with this token (requires Contents write access)";
+pub const SETTINGS_CONN_PUSH_ENABLED: &str = "Publishing enabled";
+pub const SETTINGS_CONN_READ_ONLY: &str = "Read-only";
+
+pub const BTN_REVIEW_PUSH: &str = "Review push";
+pub const BTN_VIEW_ON_GITHUB: &str = "View on GitHub";
+pub const BTN_CHECK_REMOTE: &str = "Check remote";
+pub const BTN_REVIEW_AGAIN: &str = "Review again";
+pub const BTN_PREV_PAGE: &str = "Previous";
+pub const BTN_NEXT_PAGE: &str = "Next";
+pub const BTN_VIEW_DIFF: &str = "View diff";
+pub const BTN_COPY_DIAGNOSTIC: &str = "Copy sanitized diagnostic";
+
+pub const PUSH_REVIEW_TITLE: &str = "Review push plan";
+pub const PUSH_BLOCKED_TITLE: &str = "Push blocked";
+pub const PUSH_UNCOMMITTED_WARNING: &str =
+    "Uncommitted local changes stay on disk and are not included in this push.";
+pub const PUSH_DIFF_BINARY: &str = "Binary file diff is omitted.";
+pub const PUSH_DIFF_TRUNCATED: &str = "Diff preview truncated at 64 KiB or 400 lines.";
+pub const PUSH_COMMITS_HEADING: &str = "Outgoing commits";
+pub const PUSH_FILES_HEADING: &str = "Changed files";
+pub const PUSH_SINGLE_BRANCH_NOTE: &str = "Submits exactly one non-forced branch update. Never sends wildcard refspecs, tags, or mirror operations.";
+
+pub const OPERATIONS_HEADING: &str = "Push operations and recovery";
+pub const OPERATIONS_SUBTITLE_M3: &str = "In-flight intent persists before transmission. Uncertain operations never retry automatically.";
+pub const OPERATIONS_EMPTY: &str = "No push operations recorded yet.";
+pub const OPERATIONS_DIAGNOSTIC_HEADING: &str = "Sanitized diagnostic preview";
+pub const OPERATIONS_DIAGNOSTIC_NOTE: &str = "Tokens, authorization headers, and embedded URL credentials are redacted. Review before copying or sharing.";
+pub const OP_STATE_IN_FLIGHT: &str = "Outcome unknown (check remote)";
+pub const OP_STATE_VERIFIED: &str = "Verified on remote";
+pub const OP_STATE_REJECTED: &str = "Rejected by server";
+pub const OP_STATE_CHANGED: &str = "Changed since review";
+pub const OP_STATE_CANCELED: &str = "Canceled";
+pub const OP_STATE_FOUND_ON_REMOTE: &str = "Commit found on remote (author not inferred)";
+
+pub fn push_confirm_label(count: usize, repo_full_name: &str, branch: &str) -> String {
+    let noun = if count == 1 { "commit" } else { "commits" };
+    format!("Push {count} {noun} to {repo_full_name} -> {branch}")
+}
 
 pub const RELOCATE_PLACEHOLDER: &str = "New checkout folder path";
 pub const RELOCATE_A11Y: &str = "New folder path for missing checkout";
