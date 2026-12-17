@@ -1,0 +1,20 @@
+# Antigravity backups
+.ag-init-backups/
+.ag-kit-backups/
+
+# Environment and local secrets
+.env
+.env.*
+!.env.example
+
+# Rust / Cargo build output
+/target/
+**/target/
+
+# Portable release packaging and local artifacts
+/dist/
+/logs/
+*.log
+*.redb
+*.redb.bak
+*.zip
