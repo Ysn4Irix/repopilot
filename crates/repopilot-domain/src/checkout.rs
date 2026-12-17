@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::identity::{CheckoutId, RemoteTransport, SharedGitDirId};
+use crate::identity::{CheckoutId, RemoteTransport, RepoIdentity, SharedGitDirId};
 use crate::sync::{SyncState, WorkingTreeCounts};
 
 pub const PREFS_SCHEMA_VERSION: u32 = 1;
@@ -64,6 +64,14 @@ pub struct CheckoutRecord {
     pub is_hidden: bool,
     pub last_inspected_at: DateTime<Utc>,
     pub unsupported_reason: Option<String>,
+    #[serde(default)]
+    pub linked_repo_id: Option<RepoIdentity>,
+    #[serde(default)]
+    pub last_remote_check_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub upstream_missing: bool,
+    #[serde(default)]
+    pub remote_sync_label: Option<String>,
 }
 
 impl CheckoutRecord {
@@ -187,6 +195,10 @@ pub struct AppPreferences {
     pub dock_tab: String,
     pub favorite_ids: Vec<String>,
     pub hidden_ids: Vec<String>,
+    #[serde(default)]
+    pub offline_mode: bool,
+    #[serde(default)]
+    pub background_paused: bool,
 }
 
 impl Default for AppPreferences {
@@ -210,6 +222,8 @@ impl Default for AppPreferences {
             dock_tab: "detail".to_owned(),
             favorite_ids: Vec::new(),
             hidden_ids: Vec::new(),
+            offline_mode: false,
+            background_paused: false,
         }
     }
 }
@@ -355,6 +369,10 @@ mod tests {
             is_hidden: false,
             last_inspected_at: Utc::now(),
             unsupported_reason: None,
+            linked_repo_id: None,
+            last_remote_check_at: None,
+            upstream_missing: false,
+            remote_sync_label: None,
         }
     }
 

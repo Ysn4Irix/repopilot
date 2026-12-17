@@ -30,10 +30,24 @@ pub fn merge_scan_results(
         }
     }
 
+    let existing_by_id: BTreeMap<&str, &CheckoutRecord> = existing
+        .iter()
+        .map(|r| (r.checkout_id.0.as_str(), r))
+        .collect();
+
     for mut fresh in scanned.checkouts {
         fresh.is_missing = false;
         fresh.is_favorite = fav_set.contains(fresh.checkout_id.0.as_str());
         fresh.is_hidden = hidden_set.contains(fresh.checkout_id.0.as_str());
+        if let Some(prev) = existing_by_id.get(fresh.checkout_id.0.as_str()) {
+            fresh.linked_repo_id = prev.linked_repo_id.clone();
+            fresh.last_remote_check_at = prev.last_remote_check_at;
+            fresh.remote_sync_label = prev.remote_sync_label.clone();
+            if prev.upstream_missing && prev.head_branch == fresh.head_branch {
+                fresh.upstream_missing = true;
+                fresh.sync_state = repopilot_domain::sync::SyncState::UpstreamMissing;
+            }
+        }
         merged.insert(fresh.checkout_id.0.clone(), fresh);
     }
 
@@ -68,9 +82,16 @@ pub fn relocate_checkout(
     if was_hidden && !prefs.hidden_ids.iter().any(|id| id == &new_id) {
         prefs.hidden_ids.push(new_id.clone());
     }
+    let prev_link = records
+        .iter()
+        .find(|r| r.checkout_id.0 == old_id)
+        .and_then(|r| r.linked_repo_id.clone());
     relocated.is_favorite = was_fav;
     relocated.is_hidden = was_hidden;
     relocated.is_missing = false;
+    if relocated.linked_repo_id.is_none() {
+        relocated.linked_repo_id = prev_link;
+    }
 
     records.retain(|r| r.checkout_id.0 != old_id && r.checkout_id.0 != new_id);
     records.push(relocated);
@@ -119,6 +140,10 @@ mod tests {
             is_hidden: false,
             last_inspected_at: Utc::now(),
             unsupported_reason: None,
+            linked_repo_id: None,
+            last_remote_check_at: None,
+            upstream_missing: false,
+            remote_sync_label: None,
         }
     }
 

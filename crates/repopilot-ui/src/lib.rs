@@ -1,25 +1,33 @@
 pub mod state;
 pub mod theme;
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::mpsc;
 
 use chrono::Utc;
 use egui::{
-    Align, CentralPanel, Context, Frame, Key, Layout, Margin, Modifiers, Panel, RichText,
+    Align, CentralPanel, ComboBox, Context, Frame, Key, Layout, Margin, Modifiers, Panel, RichText,
     ScrollArea, Stroke, Vec2, Window,
 };
 use egui_extras::{Column, TableBuilder};
 use repopilot_app::commands::{AppCommand, AppEvent};
 use repopilot_app::inventory::{apply_user_flags, forget_checkout};
+use repopilot_domain::activity::ActivityEvent;
 use repopilot_domain::checkout::{
-    AppPreferences, ChangedFile, CheckoutKind, CheckoutRecord, ScanError, SortDir, SortKey,
-    compare_checkouts, matches_filters,
+    AppPreferences, ChangedFile, CheckoutRecord, ScanError, SortDir, SortKey, compare_checkouts,
+    matches_filters,
+};
+use repopilot_domain::identity::RepoIdentity;
+use repopilot_domain::monitoring::{
+    ConnectionRecord, GitHubRepoRecord, SourceSyncState, find_remote_match,
 };
 use repopilot_domain::sync::SyncState;
 use repopilot_strings as s;
 use state::{
-    DockTab, Screen, format_age, format_changed_status, format_sync_state, format_working_tree,
+    ActivityKindFilter, DashboardSelection, DockTab, Screen, checkout_kind_label,
+    format_activity_kind, format_age, format_changed_status, format_recent_tag,
+    format_remote_status, format_sync_state, format_working_tree, short_oid,
 };
 use theme::{MossTokens, ThemeMode, apply_theme};
 
@@ -31,16 +39,31 @@ pub struct RepoPilotApp {
     theme_mode: ThemeMode,
     screen: Screen,
     checkouts: Vec<CheckoutRecord>,
+    connections: Vec<ConnectionRecord>,
+    github_repos: Vec<GitHubRepoRecord>,
+    activity_events: Vec<ActivityEvent>,
+    sync_states: Vec<SourceSyncState>,
+    offline: bool,
+    background_paused: bool,
+    rate_remaining: Option<u32>,
+    rate_limit: Option<u32>,
     scan_errors: Vec<ScanError>,
     is_scanning: bool,
     skipped_cycles: usize,
-    selected_id: Option<String>,
+    selection: Option<DashboardSelection>,
     dock_open: bool,
     dock_tab: DockTab,
     loaded_changes_for: Option<String>,
     loaded_changes: Vec<ChangedFile>,
     root_input: String,
     exclusions_input: String,
+    owner_scope_input: String,
+    token_input: String,
+    allow_session_fallback: bool,
+    confirm_clear_data: bool,
+    activity_filter: ActivityKindFilter,
+    activity_unread_only: bool,
+    activity_search: String,
     relocate_target_id: Option<String>,
     relocate_input: String,
     focus_search_requested: bool,
@@ -52,6 +75,11 @@ impl Default for RepoPilotApp {
     fn default() -> Self {
         Self::detached()
     }
+}
+
+enum DashboardRow {
+    Checkout(usize),
+    RemoteRepo(usize),
 }
 
 impl RepoPilotApp {
@@ -74,16 +102,31 @@ impl RepoPilotApp {
             theme_mode: ThemeMode::Light,
             screen: Screen::Dashboard,
             checkouts: Vec::new(),
+            connections: Vec::new(),
+            github_repos: Vec::new(),
+            activity_events: Vec::new(),
+            sync_states: Vec::new(),
+            offline: false,
+            background_paused: false,
+            rate_remaining: None,
+            rate_limit: None,
             scan_errors: Vec::new(),
             is_scanning: false,
             skipped_cycles: 0,
-            selected_id: None,
+            selection: None,
             dock_open: true,
             dock_tab: DockTab::Detail,
             loaded_changes_for: None,
             loaded_changes: Vec::new(),
             root_input: String::new(),
             exclusions_input,
+            owner_scope_input: String::new(),
+            token_input: String::new(),
+            allow_session_fallback: false,
+            confirm_clear_data: false,
+            activity_filter: ActivityKindFilter::All,
+            activity_unread_only: false,
+            activity_search: String::new(),
             relocate_target_id: None,
             relocate_input: String::new(),
             focus_search_requested: false,
@@ -113,7 +156,16 @@ impl RepoPilotApp {
         let events: Vec<AppEvent> = rx.try_iter().collect();
         for ev in events {
             match ev {
-                AppEvent::CacheLoaded { prefs, checkouts } => {
+                AppEvent::CacheLoaded {
+                    prefs,
+                    checkouts,
+                    connections,
+                    github_repos,
+                    activity_events,
+                    sync_states,
+                    offline,
+                    background_paused,
+                } => {
                     self.prefs = prefs;
                     self.exclusions_input = self.prefs.exclusions.join(", ");
                     self.theme_mode = if self.prefs.dark_theme {
@@ -125,9 +177,13 @@ impl RepoPilotApp {
                     self.dock_open = self.prefs.dock_open;
                     self.dock_tab = DockTab::from_key(&self.prefs.dock_tab);
                     self.checkouts = checkouts;
-                    if self.selected_id.is_none() {
-                        self.selected_id = self.checkouts.first().map(|r| r.checkout_id.0.clone());
-                    }
+                    self.connections = connections;
+                    self.github_repos = github_repos;
+                    self.activity_events = activity_events;
+                    self.sync_states = sync_states;
+                    self.offline = offline;
+                    self.background_paused = background_paused;
+                    self.ensure_selection();
                 }
                 AppEvent::ScanStarted => {
                     self.is_scanning = true;
@@ -148,9 +204,7 @@ impl RepoPilotApp {
                     } else {
                         format!("{} checkouts indexed", self.checkouts.len())
                     };
-                    if self.selected_id.is_none() {
-                        self.selected_id = self.checkouts.first().map(|r| r.checkout_id.0.clone());
-                    }
+                    self.ensure_selection();
                 }
                 AppEvent::CheckoutUpdated { checkout } => {
                     let id = checkout.checkout_id.0.clone();
@@ -160,7 +214,7 @@ impl RepoPilotApp {
                         self.checkouts.push(checkout);
                     }
                     if self.dock_tab == DockTab::Changes
-                        && self.selected_id.as_deref() == Some(id.as_str())
+                        && matches!(&self.selection, Some(DashboardSelection::Checkout(sel)) if sel == &id)
                         && let Some(row) = self.checkouts.iter().find(|r| r.checkout_id.0 == id)
                         && !row.is_missing
                         && row.kind.is_supported_for_local_status()
@@ -181,7 +235,8 @@ impl RepoPilotApp {
                     }
                 }
                 AppEvent::ChangesLoaded { checkout_id, files } => {
-                    if self.selected_id.as_deref() == Some(checkout_id.as_str()) {
+                    if matches!(&self.selection, Some(DashboardSelection::Checkout(sel)) if sel == &checkout_id)
+                    {
                         self.loaded_changes_for = Some(checkout_id);
                         self.loaded_changes = files;
                     }
@@ -194,11 +249,55 @@ impl RepoPilotApp {
                     self.checkouts
                         .retain(|r| r.checkout_id.0 != old_id && r.checkout_id.0 != new_id);
                     self.checkouts.push(new_checkout);
-                    self.selected_id = Some(new_id);
+                    self.selection = Some(DashboardSelection::Checkout(new_id));
                     self.relocate_target_id = None;
                     self.relocate_input.clear();
                     self.last_error = None;
                     self.status_note = "Checkout relocated".to_owned();
+                }
+                AppEvent::MonitoringUpdated {
+                    connections,
+                    github_repos,
+                    activity_events,
+                    sync_states,
+                    rate_remaining,
+                    rate_limit,
+                } => {
+                    self.connections = connections;
+                    self.github_repos = github_repos;
+                    self.activity_events = activity_events;
+                    self.sync_states = sync_states;
+                    if rate_remaining.is_some() {
+                        self.rate_remaining = rate_remaining;
+                    }
+                    if rate_limit.is_some() {
+                        self.rate_limit = rate_limit;
+                    }
+                    self.ensure_selection();
+                }
+                AppEvent::CheckoutsReplaced { checkouts } => {
+                    self.checkouts = checkouts;
+                    self.ensure_selection();
+                }
+                AppEvent::DataCleared => {
+                    self.prefs = AppPreferences::default();
+                    self.exclusions_input = self.prefs.exclusions.join(", ");
+                    self.theme_mode = ThemeMode::Light;
+                    apply_theme(ctx, self.theme_mode);
+                    self.checkouts.clear();
+                    self.connections.clear();
+                    self.github_repos.clear();
+                    self.activity_events.clear();
+                    self.sync_states.clear();
+                    self.offline = false;
+                    self.background_paused = false;
+                    self.rate_remaining = None;
+                    self.rate_limit = None;
+                    self.selection = None;
+                    self.loaded_changes_for = None;
+                    self.loaded_changes.clear();
+                    self.confirm_clear_data = false;
+                    self.last_error = None;
                 }
                 AppEvent::StatusNotice(msg) => {
                     self.status_note = msg;
@@ -210,6 +309,21 @@ impl RepoPilotApp {
         }
     }
 
+    fn ensure_selection(&mut self) {
+        if self.selection.is_some() {
+            return;
+        }
+        if let Some(first_chk) = self.checkouts.first() {
+            self.selection = Some(DashboardSelection::Checkout(
+                first_chk.checkout_id.0.clone(),
+            ));
+        } else if let Some(first_repo) = self.github_repos.iter().find(|r| r.monitored) {
+            self.selection = Some(DashboardSelection::RemoteRepo(
+                first_repo.identity.github_repo_id,
+            ));
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &Context) {
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
             self.screen = Screen::Dashboard;
@@ -218,13 +332,16 @@ impl RepoPilotApp {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5)) {
             if !self.prefs.roots.is_empty() {
                 self.send(AppCommand::RefreshAll);
-            } else if let Some(sel) = self.selected_row().cloned()
+            } else if let Some(sel) = self.selected_checkout().cloned()
                 && !sel.is_missing
             {
                 self.send(AppCommand::RefreshCheckout {
                     checkout_id: sel.checkout_id.0,
                     path: sel.canonical_path,
                 });
+            }
+            if !self.connections.is_empty() && !self.offline {
+                self.send(AppCommand::RefreshGitHubAll);
             }
         }
         if self.relocate_target_id.is_some()
@@ -235,14 +352,52 @@ impl RepoPilotApp {
         }
     }
 
-    fn selected_row(&self) -> Option<&CheckoutRecord> {
-        let id = self.selected_id.as_deref()?;
-        self.checkouts.iter().find(|r| r.checkout_id.0 == id)
+    fn selected_checkout(&self) -> Option<&CheckoutRecord> {
+        let Some(DashboardSelection::Checkout(id)) = &self.selection else {
+            return None;
+        };
+        self.checkouts.iter().find(|r| &r.checkout_id.0 == id)
+    }
+
+    fn selected_remote_repo(&self) -> Option<&GitHubRepoRecord> {
+        let Some(DashboardSelection::RemoteRepo(repo_id)) = &self.selection else {
+            return None;
+        };
+        self.github_repos
+            .iter()
+            .find(|r| r.identity.github_repo_id == *repo_id)
+    }
+
+    fn matched_github_repo_for(&self, checkout: &CheckoutRecord) -> Option<&GitHubRepoRecord> {
+        if let Some(linked) = &checkout.linked_repo_id {
+            return self
+                .github_repos
+                .iter()
+                .find(|r| r.identity.github_repo_id == linked.github_repo_id);
+        }
+        checkout
+            .remote_url
+            .as_deref()
+            .and_then(|u| find_remote_match(u, &self.github_repos))
+    }
+
+    fn sync_state_for_repo(&self, repo_id: u64) -> Option<&SourceSyncState> {
+        let key = format!("repo:{repo_id}");
+        self.sync_states.iter().find(|st| st.source_key == key)
+    }
+
+    fn repo_full_name(&self, repo_id: u64) -> String {
+        self.github_repos
+            .iter()
+            .find(|r| r.identity.github_repo_id == repo_id)
+            .map_or_else(|| format!("repo:{repo_id}"), |r| r.full_name.clone())
     }
 
     fn select_checkout(&mut self, id: String) {
-        if self.selected_id.as_deref() != Some(id.as_str()) {
-            self.selected_id = Some(id.clone());
+        let changed =
+            !matches!(&self.selection, Some(DashboardSelection::Checkout(cur)) if cur == &id);
+        if changed {
+            self.selection = Some(DashboardSelection::Checkout(id.clone()));
             self.loaded_changes_for = None;
             self.loaded_changes.clear();
             self.send(AppCommand::SetActiveCheckout {
@@ -259,6 +414,13 @@ impl RepoPilotApp {
                 });
             }
         }
+    }
+
+    fn select_remote_repo(&mut self, repo_id: u64) {
+        self.selection = Some(DashboardSelection::RemoteRepo(repo_id));
+        self.loaded_changes_for = None;
+        self.loaded_changes.clear();
+        self.send(AppCommand::SetActiveCheckout { checkout_id: None });
     }
 
     fn toggle_favorite(&mut self, id: &str) {
@@ -281,8 +443,9 @@ impl RepoPilotApp {
 
     fn forget_row(&mut self, id: &str) {
         forget_checkout(&mut self.checkouts, &mut self.prefs, id);
-        if self.selected_id.as_deref() == Some(id) {
-            self.selected_id = self.checkouts.first().map(|r| r.checkout_id.0.clone());
+        if matches!(&self.selection, Some(DashboardSelection::Checkout(sel)) if sel == id) {
+            self.selection = None;
+            self.ensure_selection();
         }
         self.persist_prefs();
         self.status_note = "Checkout removed from inventory (files untouched).".to_owned();
@@ -315,8 +478,23 @@ impl RepoPilotApp {
         });
     }
 
-    fn visible_indices(&self) -> Vec<usize> {
-        let mut indices: Vec<usize> = self
+    fn connect_github_from_form(&mut self) {
+        let raw_token = std::mem::take(&mut self.token_input);
+        if raw_token.trim().is_empty() {
+            self.last_error = Some("Enter a GitHub fine-grained personal access token.".to_owned());
+            return;
+        }
+        let owner_scope = self.owner_scope_input.trim().to_owned();
+        self.last_error = None;
+        self.send(AppCommand::connect_github(
+            raw_token,
+            owner_scope,
+            self.allow_session_fallback,
+        ));
+    }
+
+    fn visible_rows(&self) -> Vec<DashboardRow> {
+        let mut checkout_indices: Vec<usize> = self
             .checkouts
             .iter()
             .enumerate()
@@ -325,9 +503,63 @@ impl RepoPilotApp {
             .collect();
         let key = self.prefs.sort_key;
         let dir = self.prefs.sort_dir;
-        indices
+        checkout_indices
             .sort_by(|&a, &b| compare_checkouts(&self.checkouts[a], &self.checkouts[b], key, dir));
-        indices
+
+        let linked_repo_ids: HashSet<u64> = self
+            .checkouts
+            .iter()
+            .filter_map(|c| {
+                self.matched_github_repo_for(c)
+                    .map(|r| r.identity.github_repo_id)
+            })
+            .collect();
+
+        let query = self.prefs.filters.search_query.trim().to_ascii_lowercase();
+        let mut remote_indices: Vec<usize> = self
+            .github_repos
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.monitored && !linked_repo_ids.contains(&r.identity.github_repo_id))
+            .filter(|(_, r)| {
+                if self.prefs.filters.only_ahead
+                    || self.prefs.filters.only_diverged
+                    || self.prefs.filters.only_modified
+                    || self.prefs.filters.only_stale
+                {
+                    return false;
+                }
+                if self.prefs.filters.only_favorites && !r.is_favorite {
+                    return false;
+                }
+                if self.prefs.filters.only_attention
+                    && r.last_error.is_none()
+                    && !r.tag_scan_incomplete
+                {
+                    return false;
+                }
+                if !query.is_empty() {
+                    let hit = r.full_name.to_ascii_lowercase().contains(&query)
+                        || r.default_branch.to_ascii_lowercase().contains(&query);
+                    if !hit {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(|(i, _)| i)
+            .collect();
+        remote_indices.sort_by(|&a, &b| {
+            self.github_repos[a]
+                .full_name
+                .to_ascii_lowercase()
+                .cmp(&self.github_repos[b].full_name.to_ascii_lowercase())
+        });
+
+        let mut rows = Vec::with_capacity(checkout_indices.len() + remote_indices.len());
+        rows.extend(checkout_indices.into_iter().map(DashboardRow::Checkout));
+        rows.extend(remote_indices.into_iter().map(DashboardRow::RemoteRepo));
+        rows
     }
 
     fn toggle_sort(&mut self, key: SortKey) {
@@ -354,9 +586,12 @@ impl RepoPilotApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(s::APP_NAME).strong().color(t.ink));
-                    ui.label(RichText::new(s::M1_BANNER).small().color(t.muted));
+                    ui.label(RichText::new(s::M2_BANNER).small().color(t.muted));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(s::PLATFORM_LABEL).small().color(t.muted));
+                        if self.offline {
+                            ui.label(RichText::new(s::STATE_OFFLINE).small().color(t.warning));
+                        }
                         if !self.status_note.is_empty() {
                             ui.label(
                                 RichText::new(&self.status_note)
@@ -368,6 +603,8 @@ impl RepoPilotApp {
                 });
             });
 
+        let unread = self.activity_events.iter().filter(|e| !e.read).count();
+        let activity_label = s::activity_nav_label(unread);
         Panel::top("rp_nav_bar")
             .frame(
                 Frame::new()
@@ -378,10 +615,10 @@ impl RepoPilotApp {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for (screen, label) in [
-                        (Screen::Dashboard, s::NAV_DASHBOARD),
-                        (Screen::Activity, s::NAV_ACTIVITY),
-                        (Screen::Operations, s::NAV_OPERATIONS),
-                        (Screen::Settings, s::NAV_SETTINGS),
+                        (Screen::Dashboard, s::NAV_DASHBOARD.to_owned()),
+                        (Screen::Activity, activity_label),
+                        (Screen::Operations, s::NAV_OPERATIONS.to_owned()),
+                        (Screen::Settings, s::NAV_SETTINGS.to_owned()),
                     ] {
                         let active = self.screen == screen;
                         let btn = egui::Button::new(
@@ -400,22 +637,34 @@ impl RepoPilotApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let remote_only = self.count_remote_only_monitored();
+                        let total = self.checkouts.len() + remote_only;
                         let ahead = self.checkouts.iter().filter(|r| r.is_ahead()).count();
                         let diverged = self.checkouts.iter().filter(|r| r.is_diverged()).count();
                         let modified = self.checkouts.iter().filter(|r| r.is_modified()).count();
                         ui.label(
-                            RichText::new(s::summary_counts(
-                                self.checkouts.len(),
-                                ahead,
-                                diverged,
-                                modified,
-                            ))
-                            .small()
-                            .color(t.muted),
+                            RichText::new(s::summary_counts(total, ahead, diverged, modified))
+                                .small()
+                                .color(t.muted),
                         );
                     });
                 });
             });
+    }
+
+    fn count_remote_only_monitored(&self) -> usize {
+        let linked: HashSet<u64> = self
+            .checkouts
+            .iter()
+            .filter_map(|c| {
+                self.matched_github_repo_for(c)
+                    .map(|r| r.identity.github_repo_id)
+            })
+            .collect();
+        self.github_repos
+            .iter()
+            .filter(|r| r.monitored && !linked.contains(&r.identity.github_repo_id))
+            .count()
     }
 
     fn render_dashboard(&mut self, ui: &mut egui::Ui, t: MossTokens) {
@@ -426,7 +675,7 @@ impl RepoPilotApp {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(err).color(t.error_on_tint));
-                        if ui.button("Dismiss").clicked() {
+                        if ui.button(s::BTN_DISMISS).clicked() {
                             self.last_error = None;
                         }
                     });
@@ -498,9 +747,18 @@ impl RepoPilotApp {
                 {
                     self.send(AppCommand::RefreshAll);
                 }
+                if ui
+                    .add_enabled(
+                        !self.connections.is_empty() && !self.offline,
+                        egui::Button::new(s::BTN_REFRESH_GITHUB),
+                    )
+                    .clicked()
+                {
+                    self.send(AppCommand::RefreshGitHubAll);
+                }
                 let edit = egui::TextEdit::singleline(&mut self.prefs.filters.search_query)
                     .hint_text(s::SEARCH_PLACEHOLDER)
-                    .desired_width(220.0);
+                    .desired_width(210.0);
                 let resp = ui.add(edit);
                 resp.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::Role::TextInput, true, s::SEARCH_A11Y_LABEL)
@@ -522,12 +780,15 @@ impl RepoPilotApp {
         ui.label(RichText::new(s::SYNC_DISCLAIMER).small().color(t.muted));
         ui.add_space(6.0);
 
-        if self.checkouts.is_empty() && !self.is_scanning {
+        if self.checkouts.is_empty()
+            && self.github_repos.iter().all(|r| !r.monitored)
+            && !self.is_scanning
+        {
             self.render_empty_onboarding(ui, t);
             return;
         }
 
-        if self.checkouts.is_empty() && self.is_scanning {
+        if self.checkouts.is_empty() && self.github_repos.is_empty() && self.is_scanning {
             Frame::new()
                 .fill(t.surface)
                 .stroke(Stroke::new(1.0, t.divider))
@@ -540,10 +801,10 @@ impl RepoPilotApp {
             return;
         }
 
-        let dock_reserve = if self.dock_open { 170.0 } else { 42.0 };
+        let dock_reserve = if self.dock_open { 190.0 } else { 42.0 };
         let table_height = (ui.available_height() - dock_reserve).max(160.0);
 
-        let visible = self.visible_indices();
+        let visible = self.visible_rows();
         if visible.is_empty() {
             Frame::new()
                 .fill(t.surface)
@@ -611,14 +872,16 @@ impl RepoPilotApp {
         &mut self,
         ui: &mut egui::Ui,
         t: MossTokens,
-        visible: &[usize],
+        visible: &[DashboardRow],
         max_height: f32,
     ) {
         let now = Utc::now();
         let mut clicked_sort: Option<SortKey> = None;
-        let mut select_id: Option<String> = None;
+        let mut select_next: Option<DashboardSelection> = None;
         let mut open_folder_path: Option<String> = None;
-        let mut toggle_fav_id: Option<String> = None;
+        let mut toggle_fav_checkout: Option<String> = None;
+        let mut toggle_fav_repo: Option<(u64, bool)> = None;
+        let mut refresh_repo_id: Option<u64> = None;
 
         Frame::new()
             .fill(t.surface)
@@ -628,13 +891,14 @@ impl RepoPilotApp {
                     .striped(false)
                     .resizable(true)
                     .max_scroll_height(max_height)
-                    .column(Column::initial(190.0).at_least(130.0))
+                    .column(Column::initial(180.0).at_least(120.0))
+                    .column(Column::initial(110.0).at_least(80.0))
                     .column(Column::initial(120.0).at_least(85.0))
-                    .column(Column::initial(135.0).at_least(95.0))
-                    .column(Column::initial(145.0).at_least(110.0))
-                    .column(Column::remainder().at_least(160.0))
-                    .column(Column::initial(85.0).at_least(70.0))
-                    .column(Column::initial(140.0).at_least(110.0))
+                    .column(Column::initial(135.0).at_least(100.0))
+                    .column(Column::remainder().at_least(140.0))
+                    .column(Column::initial(115.0).at_least(85.0))
+                    .column(Column::initial(80.0).at_least(65.0))
+                    .column(Column::initial(145.0).at_least(115.0))
                     .header(28.0, |mut header| {
                         let headers = [
                             (s::COL_REPOSITORY, Some(SortKey::Repository)),
@@ -642,6 +906,7 @@ impl RepoPilotApp {
                             (s::COL_WORKING_TREE, Some(SortKey::WorkingTree)),
                             (s::COL_REMOTE_COMPARE, Some(SortKey::Ahead)),
                             (s::COL_LATEST_COMMIT, None),
+                            (s::COL_RECENT_TAG, None),
                             (s::COL_CHECKED, Some(SortKey::LastChecked)),
                             (s::COL_ACTION, None),
                         ];
@@ -675,95 +940,235 @@ impl RepoPilotApp {
                     })
                     .body(|body| {
                         body.rows(34.0, visible.len(), |mut row_ui| {
-                            let row = &self.checkouts[visible[row_ui.index()]];
-                            let is_sel =
-                                self.selected_id.as_deref() == Some(row.checkout_id.0.as_str());
-                            let wt_label = format_working_tree(row);
-                            let sync_label = format_sync_state(row);
-                            let display = row.display_repo();
-                            let a11y = s::row_a11y_label(
-                                &display,
-                                row.branch_label(),
-                                &sync_label,
-                                &wt_label,
-                            );
-                            row_ui.set_selected(is_sel);
+                            match &visible[row_ui.index()] {
+                                DashboardRow::Checkout(idx) => {
+                                    let row = &self.checkouts[*idx];
+                                    let matched = self.matched_github_repo_for(row);
+                                    let is_sel = matches!(
+                                        &self.selection,
+                                        Some(DashboardSelection::Checkout(cur)) if cur == &row.checkout_id.0
+                                    );
+                                    let wt_label = format_working_tree(row);
+                                    let sync_label = format_sync_state(row);
+                                    let display = row.display_repo();
+                                    let tag_label = format_recent_tag(matched);
+                                    let a11y = s::row_a11y_label(
+                                        &display,
+                                        row.branch_label(),
+                                        &sync_label,
+                                        &wt_label,
+                                    );
+                                    row_ui.set_selected(is_sel);
 
-                            row_ui.col(|ui| {
-                                let label = if row.is_favorite {
-                                    format!("* {display}")
-                                } else {
-                                    display.clone()
-                                };
-                                let resp = ui.selectable_label(is_sel, label);
-                                resp.widget_info(|| {
-                                    egui::WidgetInfo::selected(
-                                        egui::Role::Button,
-                                        true,
-                                        is_sel,
-                                        &a11y,
-                                    )
-                                });
-                                if resp.clicked() {
-                                    select_id = Some(row.checkout_id.0.clone());
-                                }
-                            });
-                            row_ui.col(|ui| {
-                                ui.label(
-                                    RichText::new(row.branch_label()).monospace().color(t.muted),
-                                );
-                            });
-                            row_ui.col(|ui| {
-                                let col = if row.is_missing {
-                                    t.error
-                                } else if row.is_modified() {
-                                    t.warning
-                                } else {
-                                    t.muted
-                                };
-                                ui.label(RichText::new(wt_label).color(col));
-                            });
-                            row_ui.col(|ui| {
-                                let col = if row.is_missing {
-                                    t.error
-                                } else {
-                                    match row.sync_state {
-                                        SyncState::Ahead { .. } => t.accent_text,
-                                        SyncState::Diverged { .. } | SyncState::DetachedHead => {
-                                            t.error
+                                    row_ui.col(|ui| {
+                                        let label = if row.is_favorite {
+                                            format!("* {display}")
+                                        } else {
+                                            display.clone()
+                                        };
+                                        let resp = ui.selectable_label(is_sel, label);
+                                        resp.widget_info(|| {
+                                            egui::WidgetInfo::selected(
+                                                egui::Role::Button,
+                                                true,
+                                                is_sel,
+                                                &a11y,
+                                            )
+                                        });
+                                        if resp.clicked() {
+                                            select_next = Some(DashboardSelection::Checkout(
+                                                row.checkout_id.0.clone(),
+                                            ));
                                         }
-                                        SyncState::Stale => t.warning,
-                                        SyncState::Synced => t.ok,
-                                        _ => t.muted,
-                                    }
-                                };
-                                ui.label(RichText::new(sync_label).color(col));
-                            });
-                            row_ui.col(|ui| {
-                                let subject = row
-                                    .latest_commit_subject
-                                    .as_deref()
-                                    .or(row.unsupported_reason.as_deref())
-                                    .unwrap_or("");
-                                ui.label(RichText::new(subject).color(t.muted));
-                            });
-                            row_ui.col(|ui| {
-                                ui.label(
-                                    RichText::new(format_age(now, row.last_inspected_at))
-                                        .color(t.muted),
-                                );
-                            });
-                            row_ui.col(|ui| {
-                                ui.horizontal(|ui| {
-                                    let fav_lbl = if row.is_favorite { "Unfav" } else { "Fav" };
-                                    if ui.button(fav_lbl).clicked() {
-                                        toggle_fav_id = Some(row.checkout_id.0.clone());
-                                    }
-                                    if !row.is_missing && ui.button(s::BTN_OPEN_FOLDER).clicked() {
-                                        open_folder_path = Some(row.canonical_path.clone());
-                                    }
-                                });
-                            });
+                                    });
+                                    row_ui.col(|ui| {
+                                        ui.label(
+                                            RichText::new(row.branch_label())
+                                                .monospace()
+                                                .color(t.muted),
+                                        );
+                                    });
+                                    row_ui.col(|ui| {
+                                        let col = if row.is_missing {
+                                            t.error
+                                        } else if row.is_modified() {
+                                            t.warning
+                                        } else {
+                                            t.muted
+                                        };
+                                        ui.label(RichText::new(wt_label).color(col));
+                                    });
+                                    row_ui.col(|ui| {
+                                        let col = if row.is_missing || row.upstream_missing {
+                                            t.error
+                                        } else {
+                                            match row.sync_state {
+                                                SyncState::Ahead { .. } => t.accent_text,
+                                                SyncState::Diverged { .. }
+                                                | SyncState::DetachedHead
+                                                | SyncState::UpstreamMissing => t.error,
+                                                SyncState::Stale => t.warning,
+                                                SyncState::Synced => t.ok,
+                                                _ => t.muted,
+                                            }
+                                        };
+                                        ui.label(RichText::new(sync_label).color(col));
+                                    });
+                                    row_ui.col(|ui| {
+                                        let subject = row
+                                            .latest_commit_subject
+                                            .as_deref()
+                                            .or_else(|| {
+                                                matched.and_then(|m| {
+                                                    m.latest_commit_subject.as_deref()
+                                                })
+                                            })
+                                            .or(row.unsupported_reason.as_deref())
+                                            .unwrap_or("");
+                                        ui.label(RichText::new(subject).color(t.muted));
+                                    });
+                                    row_ui.col(|ui| {
+                                        let col = if matched
+                                            .is_some_and(|m| m.tag_scan_incomplete)
+                                        {
+                                            t.warning
+                                        } else {
+                                            t.muted
+                                        };
+                                        ui.label(RichText::new(tag_label).color(col));
+                                    });
+                                    row_ui.col(|ui| {
+                                        ui.label(
+                                            RichText::new(format_age(now, row.last_inspected_at))
+                                                .color(t.muted),
+                                        );
+                                    });
+                                    row_ui.col(|ui| {
+                                        ui.horizontal(|ui| {
+                                            let fav_lbl = if row.is_favorite {
+                                                s::BTN_UNFAVORITE
+                                            } else {
+                                                s::BTN_FAVORITE
+                                            };
+                                            if ui.button(fav_lbl).clicked() {
+                                                toggle_fav_checkout =
+                                                    Some(row.checkout_id.0.clone());
+                                            }
+                                            if !row.is_missing
+                                                && ui.button(s::BTN_OPEN_FOLDER).clicked()
+                                            {
+                                                open_folder_path =
+                                                    Some(row.canonical_path.clone());
+                                            }
+                                        });
+                                    });
+                                }
+                                DashboardRow::RemoteRepo(idx) => {
+                                    let repo = &self.github_repos[*idx];
+                                    let repo_id = repo.identity.github_repo_id;
+                                    let sync_st = self.sync_state_for_repo(repo_id);
+                                    let is_sel = matches!(
+                                        &self.selection,
+                                        Some(DashboardSelection::RemoteRepo(cur)) if *cur == repo_id
+                                    );
+                                    let status_lbl =
+                                        format_remote_status(repo, sync_st, self.offline);
+                                    let tag_label = format_recent_tag(Some(repo));
+                                    let a11y = s::row_a11y_label(
+                                        &repo.full_name,
+                                        &repo.default_branch,
+                                        status_lbl,
+                                        s::STATE_REMOTE_ONLY,
+                                    );
+                                    row_ui.set_selected(is_sel);
+
+                                    row_ui.col(|ui| {
+                                        let label = if repo.is_favorite {
+                                            format!("* {}", repo.full_name)
+                                        } else {
+                                            repo.full_name.clone()
+                                        };
+                                        let resp = ui.selectable_label(is_sel, label);
+                                        resp.widget_info(|| {
+                                            egui::WidgetInfo::selected(
+                                                egui::Role::Button,
+                                                true,
+                                                is_sel,
+                                                &a11y,
+                                            )
+                                        });
+                                        if resp.clicked() {
+                                            select_next =
+                                                Some(DashboardSelection::RemoteRepo(repo_id));
+                                        }
+                                    });
+                                    row_ui.col(|ui| {
+                                        ui.label(
+                                            RichText::new(&repo.default_branch)
+                                                .monospace()
+                                                .color(t.muted),
+                                        );
+                                    });
+                                    row_ui.col(|ui| {
+                                        ui.label(RichText::new(s::STATE_REMOTE_ONLY).color(t.muted));
+                                    });
+                                    row_ui.col(|ui| {
+                                        let col = if status_lbl == s::STATE_ACCESS_LOST {
+                                            t.error
+                                        } else if status_lbl == s::STATE_OFFLINE
+                                            || status_lbl == s::STATE_PARTIAL_DATA
+                                            || status_lbl == s::STATE_TAG_SCAN_INCOMPLETE
+                                        {
+                                            t.warning
+                                        } else {
+                                            t.ok
+                                        };
+                                        ui.label(RichText::new(status_lbl).color(col));
+                                    });
+                                    row_ui.col(|ui| {
+                                        let subj = repo
+                                            .latest_commit_subject
+                                            .as_deref()
+                                            .unwrap_or(s::LABEL_NO_COMMITS);
+                                        ui.label(RichText::new(subj).color(t.muted));
+                                    });
+                                    row_ui.col(|ui| {
+                                        let col = if repo.tag_scan_incomplete {
+                                            t.warning
+                                        } else {
+                                            t.muted
+                                        };
+                                        ui.label(RichText::new(tag_label).color(col));
+                                    });
+                                    row_ui.col(|ui| {
+                                        let age = repo
+                                            .last_checked_at
+                                            .map_or_else(|| s::LABEL_NOT_CHECKED.to_owned(), |ts| format_age(now, ts));
+                                        ui.label(RichText::new(age).color(t.muted));
+                                    });
+                                    row_ui.col(|ui| {
+                                        ui.horizontal(|ui| {
+                                            let fav_lbl = if repo.is_favorite {
+                                                s::BTN_UNFAVORITE
+                                            } else {
+                                                s::BTN_FAVORITE
+                                            };
+                                            if ui.button(fav_lbl).clicked() {
+                                                toggle_fav_repo = Some((repo_id, !repo.is_favorite));
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    !self.offline,
+                                                    egui::Button::new(s::BTN_REFRESH_REPO),
+                                                )
+                                                .clicked()
+                                            {
+                                                refresh_repo_id = Some(repo_id);
+                                            }
+                                        });
+                                    });
+                                }
+                            }
                         });
                     });
             });
@@ -771,11 +1176,23 @@ impl RepoPilotApp {
         if let Some(key) = clicked_sort {
             self.toggle_sort(key);
         }
-        if let Some(id) = select_id {
-            self.select_checkout(id);
+        if let Some(sel) = select_next {
+            match sel {
+                DashboardSelection::Checkout(id) => self.select_checkout(id),
+                DashboardSelection::RemoteRepo(id) => self.select_remote_repo(id),
+            }
         }
-        if let Some(id) = toggle_fav_id {
+        if let Some(id) = toggle_fav_checkout {
             self.toggle_favorite(&id);
+        }
+        if let Some((repo_id, fav)) = toggle_fav_repo {
+            self.send(AppCommand::ToggleRepoFavorite {
+                repo_id,
+                favorite: fav,
+            });
+        }
+        if let Some(repo_id) = refresh_repo_id {
+            self.send(AppCommand::RefreshGitHubRepo { repo_id });
         }
         if let Some(path) = open_folder_path {
             self.open_folder_in_explorer(&path);
@@ -800,7 +1217,7 @@ impl RepoPilotApp {
                             self.dock_tab = tab;
                             self.dock_open = true;
                             if tab == DockTab::Changes
-                                && let Some(row) = self.selected_row().cloned()
+                                && let Some(row) = self.selected_checkout().cloned()
                                 && !row.is_missing
                                 && row.kind.is_supported_for_local_status()
                             {
@@ -831,113 +1248,409 @@ impl RepoPilotApp {
                 ui.separator();
 
                 match self.dock_tab {
-                    DockTab::Detail => {
-                        let Some(row) = self.selected_row().cloned() else {
-                            ui.label(RichText::new(s::DOCK_NO_SELECTION).color(t.muted));
-                            return;
-                        };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(row.display_repo()).strong().color(t.ink));
-                            let kind_label = match row.kind {
-                                CheckoutKind::WorkingTree => "Working tree",
-                                CheckoutKind::LinkedWorktree => "Linked worktree",
-                                CheckoutKind::BareRepository => "Bare repository",
-                                CheckoutKind::UninitializedSubmodule => "Uninitialized submodule",
-                            };
-                            ui.label(RichText::new(kind_label).small().color(t.muted));
-                            ui.label(
-                                RichText::new(&row.canonical_path)
-                                    .monospace()
-                                    .small()
-                                    .color(t.muted),
-                            );
-                        });
-                        if let Some(url) = &row.remote_url {
-                            ui.label(
-                                RichText::new(format!("Remote: {url}"))
-                                    .monospace()
-                                    .small()
-                                    .color(t.muted),
-                            );
-                        }
-                        if let Some(reason) = &row.unsupported_reason {
-                            ui.label(RichText::new(reason).small().color(t.warning));
-                        }
-                        if row.is_missing {
-                            ui.label(RichText::new(s::STATE_MISSING_NOTE).small().color(t.error));
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            if !row.is_missing && ui.button(s::BTN_OPEN_FOLDER).clicked() {
-                                self.open_folder_in_explorer(&row.canonical_path);
-                            }
-                            let fav_btn = if row.is_favorite {
-                                s::BTN_UNFAVORITE
-                            } else {
-                                s::BTN_FAVORITE
-                            };
-                            if ui.button(fav_btn).clicked() {
-                                self.toggle_favorite(&row.checkout_id.0);
-                            }
-                            let hide_btn = if row.is_hidden {
-                                s::BTN_UNHIDE
-                            } else {
-                                s::BTN_HIDE
-                            };
-                            if ui.button(hide_btn).clicked() {
-                                self.toggle_hidden(&row.checkout_id.0);
-                            }
-                            if row.is_missing && ui.button(s::BTN_RELOCATE).clicked() {
-                                self.relocate_target_id = Some(row.checkout_id.0.clone());
-                                self.relocate_input = row.canonical_path.clone();
-                            }
-                            if ui.button(s::BTN_FORGET).clicked() {
-                                self.forget_row(&row.checkout_id.0);
-                            }
-                        });
-                    }
-                    DockTab::Changes => {
-                        let Some(row) = self.selected_row().cloned() else {
-                            ui.label(RichText::new(s::DOCK_NO_SELECTION).color(t.muted));
-                            return;
-                        };
-                        if row.is_missing || !row.kind.is_supported_for_local_status() {
-                            ui.label(RichText::new(s::DOCK_CHANGES_UNSUPPORTED).color(t.muted));
-                            return;
-                        }
-                        if self.loaded_changes_for.as_deref() != Some(row.checkout_id.0.as_str()) {
-                            ui.label(RichText::new(s::DOCK_CHANGES_LOADING).color(t.muted));
-                            return;
-                        }
-                        if self.loaded_changes.is_empty() {
-                            ui.label(RichText::new(s::DOCK_CHANGES_EMPTY).color(t.ok));
-                        } else {
-                            ScrollArea::vertical().max_height(88.0).show(ui, |ui| {
-                                for file in &self.loaded_changes {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(format_changed_status(file.status))
-                                                .small()
-                                                .color(t.warning),
-                                        );
-                                        ui.label(
-                                            RichText::new(&file.path)
-                                                .monospace()
-                                                .small()
-                                                .color(t.ink),
-                                        );
-                                    });
-                                }
-                            });
-                        }
-                    }
-                    DockTab::Activity => {
-                        ui.label(RichText::new(s::ACTIVITY_SUBTITLE).color(t.muted));
-                    }
+                    DockTab::Detail => self.render_dock_detail(ui, t),
+                    DockTab::Changes => self.render_dock_changes(ui, t),
+                    DockTab::Activity => self.render_dock_activity(ui, t),
                     DockTab::Operations => {
                         ui.label(RichText::new(s::OPERATIONS_SUBTITLE).color(t.muted));
                     }
                 }
             });
+    }
+
+    fn render_dock_detail(&mut self, ui: &mut egui::Ui, t: MossTokens) {
+        if let Some(row) = self.selected_checkout().cloned() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(row.display_repo()).strong().color(t.ink));
+                ui.label(
+                    RichText::new(checkout_kind_label(row.kind))
+                        .small()
+                        .color(t.muted),
+                );
+                ui.label(
+                    RichText::new(&row.canonical_path)
+                        .monospace()
+                        .small()
+                        .color(t.muted),
+                );
+            });
+            if let Some(url) = &row.remote_url {
+                ui.label(
+                    RichText::new(format!("Remote: {url}"))
+                        .monospace()
+                        .small()
+                        .color(t.muted),
+                );
+            }
+            if !self.github_repos.is_empty() {
+                let current_label = row
+                    .linked_repo_id
+                    .as_ref()
+                    .map(|id| self.repo_full_name(id.github_repo_id))
+                    .unwrap_or_else(|| s::LABEL_UNLINKED.to_owned());
+                let mut next_link: Option<Option<RepoIdentity>> = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(s::LABEL_LINKED_REPO).small().color(t.muted));
+                    ComboBox::from_id_salt("rp_link_repo_combo")
+                        .selected_text(current_label)
+                        .show_ui(ui, |ui| {
+                            for repo in &self.github_repos {
+                                let selected = row.linked_repo_id.as_ref().is_some_and(|id| {
+                                    id.github_repo_id == repo.identity.github_repo_id
+                                });
+                                if ui.selectable_label(selected, &repo.full_name).clicked() {
+                                    next_link = Some(Some(repo.identity.clone()));
+                                }
+                            }
+                        });
+                    if row.linked_repo_id.is_some() && ui.button(s::BTN_UNLINK_REPO).clicked() {
+                        next_link = Some(None);
+                    }
+                });
+                if let Some(link) = next_link {
+                    self.send(AppCommand::LinkCheckoutRepo {
+                        checkout_id: row.checkout_id.0.clone(),
+                        repo: link,
+                    });
+                }
+            }
+            if let Some(reason) = &row.unsupported_reason {
+                ui.label(RichText::new(reason).small().color(t.warning));
+            }
+            if row.is_missing {
+                ui.label(RichText::new(s::STATE_MISSING_NOTE).small().color(t.error));
+            }
+            ui.horizontal_wrapped(|ui| {
+                if !row.is_missing && ui.button(s::BTN_OPEN_FOLDER).clicked() {
+                    self.open_folder_in_explorer(&row.canonical_path);
+                }
+                let fav_btn = if row.is_favorite {
+                    s::BTN_UNFAVORITE
+                } else {
+                    s::BTN_FAVORITE
+                };
+                if ui.button(fav_btn).clicked() {
+                    self.toggle_favorite(&row.checkout_id.0);
+                }
+                let hide_btn = if row.is_hidden {
+                    s::BTN_UNHIDE
+                } else {
+                    s::BTN_HIDE
+                };
+                if ui.button(hide_btn).clicked() {
+                    self.toggle_hidden(&row.checkout_id.0);
+                }
+                if row.is_missing && ui.button(s::BTN_RELOCATE).clicked() {
+                    self.relocate_target_id = Some(row.checkout_id.0.clone());
+                    self.relocate_input = row.canonical_path.clone();
+                }
+                if ui.button(s::BTN_FORGET).clicked() {
+                    self.forget_row(&row.checkout_id.0);
+                }
+            });
+            return;
+        }
+
+        if let Some(repo) = self.selected_remote_repo().cloned() {
+            let repo_id = repo.identity.github_repo_id;
+            let mut flags = vec![if repo.is_private {
+                s::LABEL_PRIVATE
+            } else {
+                s::LABEL_PUBLIC
+            }];
+            if repo.is_archived {
+                flags.push(s::LABEL_ARCHIVED);
+            }
+            if repo.is_fork {
+                flags.push(s::LABEL_FORK);
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(&repo.full_name).strong().color(t.ink));
+                ui.label(RichText::new(flags.join(" · ")).small().color(t.muted));
+                ui.label(
+                    RichText::new(&repo.default_branch)
+                        .monospace()
+                        .small()
+                        .color(t.muted),
+                );
+            });
+            let commit_line = format!(
+                "{} ({})",
+                repo.latest_commit_subject
+                    .as_deref()
+                    .unwrap_or(s::LABEL_NO_COMMITS),
+                short_oid(repo.latest_commit_oid.as_deref())
+            );
+            ui.label(RichText::new(commit_line).small().color(t.muted));
+            ui.label(
+                RichText::new(format!(
+                    "{}: {}",
+                    s::COL_RECENT_TAG,
+                    format_recent_tag(Some(&repo))
+                ))
+                .small()
+                .color(if repo.tag_scan_incomplete {
+                    t.warning
+                } else {
+                    t.muted
+                }),
+            );
+            if let Some(err) = &repo.last_error {
+                ui.label(RichText::new(err).small().color(t.error));
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(!self.offline, egui::Button::new(s::BTN_REFRESH_REPO))
+                    .clicked()
+                {
+                    self.send(AppCommand::RefreshGitHubRepo { repo_id });
+                }
+                let fav_lbl = if repo.is_favorite {
+                    s::BTN_UNFAVORITE
+                } else {
+                    s::BTN_FAVORITE
+                };
+                if ui.button(fav_lbl).clicked() {
+                    self.send(AppCommand::ToggleRepoFavorite {
+                        repo_id,
+                        favorite: !repo.is_favorite,
+                    });
+                }
+                if ui.button(s::BTN_STOP_MONITORING).clicked() {
+                    self.send(AppCommand::ToggleRepoMonitored {
+                        repo_id,
+                        monitored: false,
+                    });
+                }
+            });
+            return;
+        }
+
+        ui.label(RichText::new(s::DOCK_NO_SELECTION).color(t.muted));
+    }
+
+    fn render_dock_changes(&mut self, ui: &mut egui::Ui, t: MossTokens) {
+        let Some(row) = self.selected_checkout().cloned() else {
+            ui.label(RichText::new(s::DOCK_CHANGES_UNSUPPORTED).color(t.muted));
+            return;
+        };
+        if row.is_missing || !row.kind.is_supported_for_local_status() {
+            ui.label(RichText::new(s::DOCK_CHANGES_UNSUPPORTED).color(t.muted));
+            return;
+        }
+        if self.loaded_changes_for.as_deref() != Some(row.checkout_id.0.as_str()) {
+            ui.label(RichText::new(s::DOCK_CHANGES_LOADING).color(t.muted));
+            return;
+        }
+        if self.loaded_changes.is_empty() {
+            ui.label(RichText::new(s::DOCK_CHANGES_EMPTY).color(t.ok));
+        } else {
+            ScrollArea::vertical().max_height(88.0).show(ui, |ui| {
+                for file in &self.loaded_changes {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format_changed_status(file.status))
+                                .small()
+                                .color(t.warning),
+                        );
+                        ui.label(RichText::new(&file.path).monospace().small().color(t.ink));
+                    });
+                }
+            });
+        }
+    }
+
+    fn render_dock_activity(&self, ui: &mut egui::Ui, t: MossTokens) {
+        ui.label(RichText::new(s::ACTIVITY_SUBTITLE).small().color(t.muted));
+        let filter_repo_id = match &self.selection {
+            Some(DashboardSelection::RemoteRepo(id)) => Some(*id),
+            Some(DashboardSelection::Checkout(_)) => self
+                .selected_checkout()
+                .and_then(|c| self.matched_github_repo_for(c))
+                .map(|r| r.identity.github_repo_id),
+            None => None,
+        };
+        let matching: Vec<&ActivityEvent> = self
+            .activity_events
+            .iter()
+            .filter(|e| filter_repo_id.is_none_or(|id| e.repo.github_repo_id == id))
+            .take(5)
+            .collect();
+        if matching.is_empty() {
+            ui.label(RichText::new(s::ACTIVITY_EMPTY).small().color(t.muted));
+            return;
+        }
+        let now = Utc::now();
+        for ev in matching {
+            let line = format!(
+                "{} · {} · {} ({} -> {}) · {}",
+                format_activity_kind(&ev.kind),
+                self.repo_full_name(ev.repo.github_repo_id),
+                ev.ref_name,
+                short_oid(ev.prior_target.as_deref()),
+                short_oid(ev.current_target.as_deref()),
+                format_age(now, ev.observed_at)
+            );
+            ui.label(RichText::new(line).small().color(t.ink));
+        }
+    }
+
+    fn render_activity_screen(&mut self, ui: &mut egui::Ui, t: MossTokens) {
+        ui.label(RichText::new(s::NAV_ACTIVITY).strong().color(t.ink));
+        ui.label(RichText::new(s::ACTIVITY_SUBTITLE).small().color(t.muted));
+        ui.add_space(6.0);
+
+        ui.horizontal_wrapped(|ui| {
+            for (filter, label) in [
+                (ActivityKindFilter::All, s::ACTIVITY_FILTER_ALL),
+                (ActivityKindFilter::Commits, s::ACTIVITY_FILTER_COMMITS),
+                (ActivityKindFilter::Tags, s::ACTIVITY_FILTER_TAGS),
+                (ActivityKindFilter::Rewrites, s::ACTIVITY_FILTER_REWRITES),
+            ] {
+                let active = self.activity_filter == filter;
+                let btn = egui::Button::new(RichText::new(label).color(if active {
+                    t.accent_fg
+                } else {
+                    t.ink
+                }))
+                .fill(if active { t.accent } else { t.surface })
+                .stroke(Stroke::new(
+                    1.0,
+                    if active { t.accent } else { t.control_border },
+                ));
+                if ui.add(btn).clicked() {
+                    self.activity_filter = filter;
+                }
+            }
+
+            let unread_btn = egui::Button::new(RichText::new(s::ACTIVITY_FILTER_UNREAD).color(
+                if self.activity_unread_only {
+                    t.accent_fg
+                } else {
+                    t.ink
+                },
+            ))
+            .fill(if self.activity_unread_only {
+                t.accent
+            } else {
+                t.surface
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if self.activity_unread_only {
+                    t.accent
+                } else {
+                    t.control_border
+                },
+            ));
+            if ui.add(unread_btn).clicked() {
+                self.activity_unread_only = !self.activity_unread_only;
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let has_unread = self.activity_events.iter().any(|e| !e.read);
+                if ui
+                    .add_enabled(has_unread, egui::Button::new(s::BTN_MARK_ALL_READ))
+                    .clicked()
+                {
+                    self.send(AppCommand::MarkAllEventsRead);
+                }
+                let edit = egui::TextEdit::singleline(&mut self.activity_search)
+                    .hint_text(s::ACTIVITY_SEARCH_PLACEHOLDER)
+                    .desired_width(220.0);
+                let resp = ui.add(edit);
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::TextInput, true, s::ACTIVITY_SEARCH_A11Y)
+                });
+            });
+        });
+        ui.add_space(8.0);
+
+        let query = self.activity_search.trim().to_ascii_lowercase();
+        let filtered: Vec<ActivityEvent> = self
+            .activity_events
+            .iter()
+            .filter(|e| self.activity_filter.matches(&e.kind))
+            .filter(|e| !self.activity_unread_only || !e.read)
+            .filter(|e| {
+                if query.is_empty() {
+                    return true;
+                }
+                let name = self
+                    .repo_full_name(e.repo.github_repo_id)
+                    .to_ascii_lowercase();
+                name.contains(&query) || e.ref_name.to_ascii_lowercase().contains(&query)
+            })
+            .cloned()
+            .collect();
+
+        if filtered.is_empty() {
+            Frame::new()
+                .fill(t.surface)
+                .stroke(Stroke::new(1.0, t.divider))
+                .inner_margin(Margin::same(24))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(s::ACTIVITY_EMPTY).color(t.muted));
+                });
+            return;
+        }
+
+        let now = Utc::now();
+        let mut mark_read_id: Option<String> = None;
+        ScrollArea::vertical().show(ui, |ui| {
+            for ev in filtered {
+                Frame::new()
+                    .fill(if ev.read { t.surface } else { t.selected })
+                    .stroke(Stroke::new(1.0, t.divider))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format_activity_kind(&ev.kind))
+                                    .strong()
+                                    .color(t.ink),
+                            );
+                            ui.label(
+                                RichText::new(self.repo_full_name(ev.repo.github_repo_id))
+                                    .strong()
+                                    .color(t.accent_text),
+                            );
+                            ui.label(RichText::new(&ev.ref_name).monospace().color(t.muted));
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} -> {}",
+                                    short_oid(ev.prior_target.as_deref()),
+                                    short_oid(ev.current_target.as_deref())
+                                ))
+                                .monospace()
+                                .small()
+                                .color(t.muted),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if !ev.read && ui.button(s::BTN_MARK_READ).clicked() {
+                                    mark_read_id = Some(ev.id.clone());
+                                }
+                                let read_lbl = if ev.read {
+                                    s::EVENT_READ
+                                } else {
+                                    s::EVENT_UNREAD
+                                };
+                                ui.label(RichText::new(read_lbl).small().color(t.muted));
+                                ui.label(
+                                    RichText::new(format_age(now, ev.observed_at))
+                                        .small()
+                                        .color(t.muted),
+                                );
+                            });
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+        });
+
+        if let Some(event_id) = mark_read_id {
+            self.send(AppCommand::MarkEventRead { event_id });
+        }
     }
 
     fn render_settings_screen(&mut self, ui: &mut egui::Ui, t: MossTokens) {
@@ -946,6 +1659,185 @@ impl RepoPilotApp {
             ui.label(RichText::new(s::SETTINGS_SUBTITLE).color(t.muted));
             ui.separator();
 
+            if let Some(err) = self.last_error.clone() {
+                Frame::new()
+                    .fill(t.error_tint)
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(err).color(t.error_on_tint));
+                            if ui.button(s::BTN_DISMISS).clicked() {
+                                self.last_error = None;
+                            }
+                        });
+                    });
+                ui.add_space(6.0);
+            }
+
+            // GitHub connections (fine-grained PAT)
+            ui.label(
+                RichText::new(s::SETTINGS_CONNECTIONS_HEADING)
+                    .strong()
+                    .color(t.ink),
+            );
+            ui.label(
+                RichText::new(s::SETTINGS_CONNECTIONS_SCOPE)
+                    .small()
+                    .color(t.muted),
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(s::SETTINGS_OWNER_LABEL).color(t.ink));
+                let owner_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.owner_scope_input).desired_width(180.0),
+                );
+                owner_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::TextInput, true, s::SETTINGS_OWNER_LABEL)
+                });
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(s::SETTINGS_TOKEN_LABEL).color(t.ink));
+                let tok_edit = egui::TextEdit::singleline(&mut self.token_input)
+                    .password(true)
+                    .hint_text(s::SETTINGS_TOKEN_HINT)
+                    .desired_width(300.0);
+                let resp = ui.add(tok_edit);
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::TextInput, true, s::SETTINGS_TOKEN_LABEL)
+                });
+                let connect_btn =
+                    egui::Button::new(RichText::new(s::BTN_CONNECT_GITHUB).color(t.accent_fg))
+                        .fill(t.accent);
+                if ui.add_enabled(!self.offline, connect_btn).clicked() {
+                    self.connect_github_from_form();
+                }
+            });
+            ui.checkbox(
+                &mut self.allow_session_fallback,
+                s::SETTINGS_SESSION_FALLBACK,
+            );
+            ui.label(
+                RichText::new(s::SETTINGS_DISCONNECT_NOTE)
+                    .small()
+                    .color(t.muted),
+            );
+            ui.add_space(4.0);
+
+            if self.connections.is_empty() {
+                ui.label(RichText::new(s::SETTINGS_NO_CONNECTIONS).color(t.muted));
+            } else {
+                let mut disconnect_id: Option<String> = None;
+                let now = Utc::now();
+                for conn in &self.connections {
+                    Frame::new()
+                        .fill(t.surface)
+                        .stroke(Stroke::new(1.0, t.divider))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(&conn.login).strong().color(t.ink));
+                                let scope_lbl = if conn.owner_scope.is_empty() {
+                                    "all accessible owners"
+                                } else {
+                                    conn.owner_scope.as_str()
+                                };
+                                ui.label(RichText::new(scope_lbl).small().color(t.muted));
+                                ui.label(
+                                    RichText::new(&conn.persistence_label)
+                                        .small()
+                                        .color(t.muted),
+                                );
+                                if let Some(ts) = conn.last_validated_at {
+                                    ui.label(
+                                        RichText::new(format_age(now, ts)).small().color(t.muted),
+                                    );
+                                }
+                                if ui.button(s::BTN_DISCONNECT).clicked() {
+                                    disconnect_id = Some(conn.connection_id.clone());
+                                }
+                            });
+                            if let Some(err) = &conn.last_error {
+                                ui.label(RichText::new(err).small().color(t.error));
+                            }
+                        });
+                    ui.add_space(4.0);
+                }
+                if let Some(connection_id) = disconnect_id {
+                    self.send(AppCommand::DisconnectConnection { connection_id });
+                }
+            }
+
+            // Monitoring controls
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new(s::SETTINGS_MONITORING_HEADING)
+                    .strong()
+                    .color(t.ink),
+            );
+            let mut next_offline = self.offline;
+            if ui
+                .checkbox(&mut next_offline, s::SETTINGS_OFFLINE_TOGGLE)
+                .changed()
+            {
+                self.offline = next_offline;
+                self.send(AppCommand::SetOfflineMode(next_offline));
+            }
+            let mut next_paused = self.background_paused;
+            if ui
+                .checkbox(&mut next_paused, s::SETTINGS_PAUSE_TOGGLE)
+                .changed()
+            {
+                self.background_paused = next_paused;
+                self.send(AppCommand::SetBackgroundPaused(next_paused));
+            }
+            let rate_text = match (self.rate_remaining, self.rate_limit) {
+                (Some(rem), Some(lim)) => format!("{}: {rem} / {lim}", s::LABEL_RATE_LIMIT),
+                _ => s::SETTINGS_RATE_LIMIT_UNKNOWN.to_owned(),
+            };
+            ui.label(RichText::new(rate_text).small().color(t.muted));
+
+            if !self.github_repos.is_empty() {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(s::SETTINGS_OTHER_REPOS_HEADING)
+                        .strong()
+                        .color(t.ink),
+                );
+                let mut toggle_monitor: Option<(u64, bool)> = None;
+                ScrollArea::vertical()
+                    .id_salt("rp_settings_repos_scroll")
+                    .max_height(140.0)
+                    .show(ui, |ui| {
+                        for repo in &self.github_repos {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&repo.full_name).color(t.ink));
+                                let vis = if repo.is_private {
+                                    s::LABEL_PRIVATE
+                                } else {
+                                    s::LABEL_PUBLIC
+                                };
+                                ui.label(RichText::new(vis).small().color(t.muted));
+                                let btn_lbl = if repo.monitored {
+                                    s::BTN_STOP_MONITORING
+                                } else {
+                                    s::BTN_MONITOR
+                                };
+                                if ui.button(btn_lbl).clicked() {
+                                    toggle_monitor =
+                                        Some((repo.identity.github_repo_id, !repo.monitored));
+                                }
+                            });
+                        }
+                    });
+                if let Some((repo_id, monitored)) = toggle_monitor {
+                    self.send(AppCommand::ToggleRepoMonitored { repo_id, monitored });
+                }
+            } else if self.connections.is_empty() {
+                ui.label(RichText::new(s::SETTINGS_NO_REPOS).small().color(t.muted));
+            }
+
+            // Local folder roots
+            ui.add_space(12.0);
             ui.label(RichText::new(s::SCAN_ROOTS_HEADING).strong().color(t.ink));
             ui.horizontal_wrapped(|ui| {
                 let edit = egui::TextEdit::singleline(&mut self.root_input)
@@ -997,7 +1889,12 @@ impl RepoPilotApp {
             ui.add_space(10.0);
             ui.label(RichText::new(s::EXCLUSIONS_LABEL).strong().color(t.ink));
             ui.horizontal_wrapped(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.exclusions_input).desired_width(360.0));
+                let excl_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.exclusions_input).desired_width(360.0),
+                );
+                excl_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::TextInput, true, s::EXCLUSIONS_LABEL)
+                });
                 if ui.button(s::BTN_SAVE_EXCLUSIONS).clicked() {
                     self.prefs.exclusions = self
                         .exclusions_input
@@ -1037,6 +1934,7 @@ impl RepoPilotApp {
                 );
             }
 
+            // Appearance
             ui.add_space(12.0);
             ui.label(RichText::new(s::SETTINGS_APPEARANCE).strong().color(t.ink));
             ui.horizontal(|ui| {
@@ -1058,9 +1956,30 @@ impl RepoPilotApp {
                 }
             });
 
+            // Privacy & clear data
             ui.add_space(12.0);
             ui.label(RichText::new(s::SETTINGS_SECURITY).strong().color(t.ink));
             ui.label(RichText::new(s::SETTINGS_SECURITY_BODY).color(t.muted));
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(s::SETTINGS_CLEAR_DATA_NOTE)
+                    .small()
+                    .color(t.muted),
+            );
+            ui.horizontal(|ui| {
+                if self.confirm_clear_data {
+                    if ui.button(s::BTN_CONFIRM_CLEAR).clicked() {
+                        self.confirm_clear_data = false;
+                        self.send(AppCommand::ClearLocalData);
+                    }
+                    if ui.button(s::BTN_CANCEL).clicked() {
+                        self.confirm_clear_data = false;
+                    }
+                } else if ui.button(s::BTN_CLEAR_LOCAL_DATA).clicked() {
+                    self.confirm_clear_data = true;
+                }
+            });
+
             ui.add_space(8.0);
             ui.label(
                 RichText::new(s::SETTINGS_PUBLISHING_GATE)
@@ -1146,10 +2065,7 @@ impl eframe::App for RepoPilotApp {
             )
             .show(ui, |ui| match self.screen {
                 Screen::Dashboard => self.render_dashboard(ui, t),
-                Screen::Activity => {
-                    ui.label(RichText::new(s::NAV_ACTIVITY).strong().color(t.ink));
-                    ui.label(RichText::new(s::ACTIVITY_SUBTITLE).color(t.muted));
-                }
+                Screen::Activity => self.render_activity_screen(ui, t),
                 Screen::Operations => {
                     ui.label(RichText::new(s::NAV_OPERATIONS).strong().color(t.ink));
                     ui.label(RichText::new(s::OPERATIONS_SUBTITLE).color(t.muted));
@@ -1172,6 +2088,9 @@ mod tests {
     fn detached_app_starts_empty_with_no_fake_rows() {
         let app = RepoPilotApp::detached();
         assert!(app.checkouts.is_empty());
+        assert!(app.github_repos.is_empty());
+        assert!(app.connections.is_empty());
+        assert!(app.activity_events.is_empty());
         assert_eq!(app.screen, Screen::Dashboard);
         assert_eq!(app.dock_tab, DockTab::Detail);
     }

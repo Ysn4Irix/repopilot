@@ -13,3 +13,4 @@ chrono.workspace = true
 repopilot-domain.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+zeroize.workspace = true

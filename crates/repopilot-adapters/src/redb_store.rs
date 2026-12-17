@@ -3,8 +3,11 @@ use std::path::{Path, PathBuf};
 
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use repopilot_app::ports::{OperationStorePort, PortError, PreferencesStorePort};
-use repopilot_domain::activity::ActivityEvent;
+use repopilot_domain::activity::{ActivityEvent, TagSnapshot};
 use repopilot_domain::checkout::{AppPreferences, CheckoutRecord};
+use repopilot_domain::monitoring::{
+    BranchSnapshot, ConnectionRecord, GitHubRepoRecord, SourceSyncState,
+};
 use repopilot_domain::push::{OperationPhase, OperationRecord};
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
@@ -15,6 +18,12 @@ const EVENTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("activit
 const OPERATIONS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("operations");
 const PREFERENCES_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("preferences");
 const CHECKOUTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("checkouts");
+const CONNECTIONS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("connections");
+const GITHUB_REPOS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("github_repos");
+const BRANCH_SNAPSHOTS_TABLE: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("branch_snapshots");
+const TAG_SNAPSHOTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("tag_snapshots");
+const SYNC_STATES_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("sync_states");
 
 const KEY_SCHEMA_VERSION: &str = "schema_version";
 const KEY_APP_PREFERENCES: &str = "app_preferences";
@@ -86,6 +95,21 @@ impl RedbStore {
             let _ = write_txn
                 .open_table(CHECKOUTS_TABLE)
                 .map_err(|e| PortError::Storage(e.to_string()))?;
+            let _ = write_txn
+                .open_table(CONNECTIONS_TABLE)
+                .map_err(|e| PortError::Storage(e.to_string()))?;
+            let _ = write_txn
+                .open_table(GITHUB_REPOS_TABLE)
+                .map_err(|e| PortError::Storage(e.to_string()))?;
+            let _ = write_txn
+                .open_table(BRANCH_SNAPSHOTS_TABLE)
+                .map_err(|e| PortError::Storage(e.to_string()))?;
+            let _ = write_txn
+                .open_table(TAG_SNAPSHOTS_TABLE)
+                .map_err(|e| PortError::Storage(e.to_string()))?;
+            let _ = write_txn
+                .open_table(SYNC_STATES_TABLE)
+                .map_err(|e| PortError::Storage(e.to_string()))?;
         }
         write_txn
             .commit()
@@ -146,6 +170,310 @@ impl RedbStore {
             .open_table(EVENTS_TABLE)
             .map_err(|e| PortError::Storage(e.to_string()))?;
         table.len().map_err(|e| PortError::Storage(e.to_string()))
+    }
+
+    pub fn load_connections(&self) -> Result<Vec<ConnectionRecord>, PortError> {
+        self.load_all_json(CONNECTIONS_TABLE)
+    }
+
+    pub fn save_connections(&self, records: &[ConnectionRecord]) -> Result<(), PortError> {
+        let pairs: Vec<(String, Vec<u8>)> = records
+            .iter()
+            .map(|r| {
+                serde_json::to_vec(r)
+                    .map(|b| (r.connection_id.clone(), b))
+                    .map_err(|e| PortError::Storage(e.to_string()))
+            })
+            .collect::<Result<_, _>>()?;
+        self.replace_table_bytes(CONNECTIONS_TABLE, &pairs)
+    }
+
+    pub fn load_github_repos(&self) -> Result<Vec<GitHubRepoRecord>, PortError> {
+        self.load_all_json(GITHUB_REPOS_TABLE)
+    }
+
+    pub fn save_github_repos(&self, records: &[GitHubRepoRecord]) -> Result<(), PortError> {
+        let pairs: Vec<(String, Vec<u8>)> = records
+            .iter()
+            .map(|r| {
+                serde_json::to_vec(r)
+                    .map(|b| (r.identity.github_repo_id.to_string(), b))
+                    .map_err(|e| PortError::Storage(e.to_string()))
+            })
+            .collect::<Result<_, _>>()?;
+        self.replace_table_bytes(GITHUB_REPOS_TABLE, &pairs)
+    }
+
+    pub fn load_activity_events(&self) -> Result<Vec<ActivityEvent>, PortError> {
+        let mut events: Vec<ActivityEvent> = self.load_all_json(EVENTS_TABLE)?;
+        events.sort_by_key(|a| std::cmp::Reverse(a.observed_at));
+        Ok(events)
+    }
+
+    pub fn save_activity_events(&self, events: &[ActivityEvent]) -> Result<(), PortError> {
+        let pairs: Vec<(String, Vec<u8>)> = events
+            .iter()
+            .map(|e| {
+                serde_json::to_vec(e)
+                    .map(|b| (e.id.clone(), b))
+                    .map_err(|err| PortError::Storage(err.to_string()))
+            })
+            .collect::<Result<_, _>>()?;
+        self.replace_table_bytes(EVENTS_TABLE, &pairs)
+    }
+
+    pub fn load_sync_states(&self) -> Result<Vec<SourceSyncState>, PortError> {
+        self.load_all_json(SYNC_STATES_TABLE)
+    }
+
+    pub fn save_sync_states(&self, states: &[SourceSyncState]) -> Result<(), PortError> {
+        let pairs: Vec<(String, Vec<u8>)> = states
+            .iter()
+            .map(|s| {
+                serde_json::to_vec(s)
+                    .map(|b| (s.source_key.clone(), b))
+                    .map_err(|e| PortError::Storage(e.to_string()))
+            })
+            .collect::<Result<_, _>>()?;
+        self.replace_table_bytes(SYNC_STATES_TABLE, &pairs)
+    }
+
+    pub fn load_branch_snapshot(&self, key: &str) -> Result<Option<BranchSnapshot>, PortError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| PortError::Storage(e.to_string()))?;
+        let table = read_txn
+            .open_table(BRANCH_SNAPSHOTS_TABLE)
+            .map_err(|e| PortError::Storage(e.to_string()))?;
+        let Some(val) = table
+            .get(key)
+            .map_err(|e| PortError::Storage(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        serde_json::from_slice(val.value())
+            .map(Some)
+            .map_err(|e| PortError::Storage(e.to_string()))
+    }
+
+    pub fn commit_branch_snapshot_and_events(
+        &self,
+        key: &str,
+        snapshot: &BranchSnapshot,
+        events: &[ActivityEvent],
+    ) -> Result<(), PortError> {
+        let snap_bytes =
+            serde_json::to_vec(snapshot).map_err(|e| PortError::Storage(e.to_string()))?;
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| PortError::Storage(e.to_string()))?;
+        {
+            let mut snaps = write_txn
+                .open_table(BRANCH_SNAPSHOTS_TABLE)
+                .map_err(|e| PortError::Storage(e.to_string()))?;
+            snaps
+                .insert(key, snap_bytes.as_slice())
+                .map_err(|e| PortError::Storage(e.to_string()))?;
+            let mut ev_tbl = write_txn
+                .open_table(EVENTS_TABLE)
+                .map_err(|e| PortError::Storage(e.to_string()))?;
+            for ev in events {
+                let bytes =
+                    serde_json::to_vec(ev).map_err(|e| PortError::Storage(e.to_string()))?;
+                ev_tbl
+                    .insert(ev.id.as_str(), bytes.as_slice())
+                    .map_err(|e| PortError::Storage(e.to_string()))?;
+            }
+        }
+        write_txn
+            .commit()
+            .map_err(|e| PortError::Storage(e.to_string()))
+    }
+
+    pub fn load_tag_snapshot(&self, key: &str) -> Result<Option<TagSnapshot>, PortError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| PortError::Storage(e.to_string()))?;
+        let table = read_txn
+            .open_table(TAG_SNAPSHOTS_TABLE)
+            .map_err(|e| PortError::Storage(e.to_string()))?;
+        let Some(val) = table
+            .get(key)
+            .map_err(|e| PortError::Storage(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        serde_json::from_slice(val.value())
+            .map(Some)
+            .map_err(|e| PortError::Storage(e.to_string()))
+    }
+
+    pub fn commit_tag_snapshot_and_events(
+        &self,
+        key: &str,
+        snapshot: &TagSnapshot,
+        events: &[ActivityEvent],
+    ) -> Result<(), PortError> {
+        let snap_bytes =
+            serde_json::to_vec(snapshot).map_err(|e| PortError::Storage(e.to_string()))?;
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| PortError::Storage(e.to_string()))?;
+        {
+            let mut snaps = write_txn
+                .open_table(TAG_SNAPSHOTS_TABLE)
+                .map_err(|e| PortError::Storage(e.to_string()))?;
+            snaps
+                .insert(key, snap_bytes.as_slice())
+                .map_err(|e| PortError::Storage(e.to_string()))?;
+            let mut ev_tbl = write_txn
+                .open_table(EVENTS_TABLE)
+                .map_err(|e| PortError::Storage(e.to_string()))?;
+            for ev in events {
+                let bytes =
+                    serde_json::to_vec(ev).map_err(|e| PortError::Storage(e.to_string()))?;
+                ev_tbl
+                    .insert(ev.id.as_str(), bytes.as_slice())
+                    .map_err(|e| PortError::Storage(e.to_string()))?;
+            }
+        }
+        write_txn
+            .commit()
+            .map_err(|e| PortError::Storage(e.to_string()))
+    }
+
+    /// Removes cached branch/tag snapshots and sync states for disconnected private repos (SEC-06).
+    pub fn purge_repo_snapshots_and_sync(&self, repo_ids: &[u64]) -> Result<(), PortError> {
+        if repo_ids.is_empty() {
+            return Ok(());
+        }
+        let prefixes: Vec<String> = repo_ids.iter().map(|id| format!("{id}:")).collect();
+        let exact_sync: Vec<String> = repo_ids.iter().map(|id| format!("repo:{id}")).collect();
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| PortError::Storage(e.to_string()))?;
+        for (def, match_exact) in [
+            (BRANCH_SNAPSHOTS_TABLE, false),
+            (TAG_SNAPSHOTS_TABLE, false),
+            (SYNC_STATES_TABLE, true),
+        ] {
+            let mut tbl = write_txn
+                .open_table(def)
+                .map_err(|e| PortError::Storage(e.to_string()))?;
+            let keys_to_remove: Vec<String> = tbl
+                .iter()
+                .map_err(|e| PortError::Storage(e.to_string()))?
+                .filter_map(|res| res.ok().map(|(k, _)| k.value().to_owned()))
+                .filter(|key| {
+                    prefixes.iter().any(|p| key.starts_with(p))
+                        || (match_exact
+                            && exact_sync
+                                .iter()
+                                .any(|ex| key == ex || key.starts_with(&format!("{ex}:"))))
+                })
+                .collect();
+            for key in keys_to_remove {
+                let _ = tbl.remove(key.as_str());
+            }
+        }
+        write_txn
+            .commit()
+            .map_err(|e| PortError::Storage(e.to_string()))
+    }
+
+    /// Clears all cached metadata and preferences while leaving local checkouts untouched (SEC-05).
+    pub fn clear_all_local_data(&self) -> Result<(), PortError> {
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| PortError::Storage(e.to_string()))?;
+        for def in [
+            SNAPSHOTS_TABLE,
+            EVENTS_TABLE,
+            PREFERENCES_TABLE,
+            CHECKOUTS_TABLE,
+            CONNECTIONS_TABLE,
+            GITHUB_REPOS_TABLE,
+            BRANCH_SNAPSHOTS_TABLE,
+            TAG_SNAPSHOTS_TABLE,
+            SYNC_STATES_TABLE,
+        ] {
+            let mut tbl = write_txn
+                .open_table(def)
+                .map_err(|e| PortError::Storage(e.to_string()))?;
+            let keys: Vec<String> = tbl
+                .iter()
+                .map_err(|e| PortError::Storage(e.to_string()))?
+                .filter_map(|res| res.ok().map(|(k, _)| k.value().to_owned()))
+                .collect();
+            for key in keys {
+                let _ = tbl.remove(key.as_str());
+            }
+        }
+        write_txn
+            .commit()
+            .map_err(|e| PortError::Storage(e.to_string()))
+    }
+
+    fn load_all_json<T: serde::de::DeserializeOwned>(
+        &self,
+        def: TableDefinition<&str, &[u8]>,
+    ) -> Result<Vec<T>, PortError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| PortError::Storage(e.to_string()))?;
+        let table = read_txn
+            .open_table(def)
+            .map_err(|e| PortError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for entry in table
+            .iter()
+            .map_err(|e| PortError::Storage(e.to_string()))?
+        {
+            let (_, val) = entry.map_err(|e| PortError::Storage(e.to_string()))?;
+            let item: T = serde_json::from_slice(val.value())
+                .map_err(|e| PortError::Storage(e.to_string()))?;
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    fn replace_table_bytes(
+        &self,
+        def: TableDefinition<&str, &[u8]>,
+        pairs: &[(String, Vec<u8>)],
+    ) -> Result<(), PortError> {
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| PortError::Storage(e.to_string()))?;
+        {
+            let mut table = write_txn
+                .open_table(def)
+                .map_err(|e| PortError::Storage(e.to_string()))?;
+            let keys: Vec<String> = table
+                .iter()
+                .map_err(|e| PortError::Storage(e.to_string()))?
+                .filter_map(|res| res.ok().map(|(k, _)| k.value().to_owned()))
+                .collect();
+            for key in keys {
+                let _ = table.remove(key.as_str());
+            }
+            for (k, v) in pairs {
+                table
+                    .insert(k.as_str(), v.as_slice())
+                    .map_err(|e| PortError::Storage(e.to_string()))?;
+            }
+        }
+        write_txn
+            .commit()
+            .map_err(|e| PortError::Storage(e.to_string()))
     }
 }
 
@@ -451,6 +779,10 @@ mod tests {
                 is_hidden: false,
                 last_inspected_at: Utc::now(),
                 unsupported_reason: None,
+                linked_repo_id: None,
+                last_remote_check_at: None,
+                upstream_missing: false,
+                remote_sync_label: None,
             };
             assert!(store.save_checkouts(&[row]).is_ok());
         }

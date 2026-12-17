@@ -2,7 +2,7 @@
 
 pub const APP_NAME: &str = "RepoPilot";
 pub const WINDOW_TITLE: &str = "RepoPilot";
-pub const M1_BANNER: &str = "Local inventory (M1) · GitHub sync in M2, push in M3";
+pub const M2_BANNER: &str = "Monitoring (M2) · Publishing disabled until M3 transport gate";
 pub const PLATFORM_LABEL: &str = "Windows 11 x64";
 
 pub const NAV_DASHBOARD: &str = "Dashboard";
@@ -20,9 +20,9 @@ pub const FILTER_SHOW_HIDDEN: &str = "Show hidden";
 pub const SEARCH_PLACEHOLDER: &str = "Search repo, path, branch (Ctrl+K)";
 pub const SEARCH_A11Y_LABEL: &str = "Search repositories, paths, and branches";
 pub const BTN_REFRESH: &str = "Refresh (F5)";
+pub const BTN_REFRESH_GITHUB: &str = "Refresh GitHub";
 pub const BTN_SCAN_FOLDERS: &str = "Scan folders";
 pub const BTN_CANCEL_SCAN: &str = "Cancel scan";
-pub const BTN_ADD_ROOT: &str = "Add folder";
 pub const BTN_REMOVE: &str = "Remove";
 pub const BTN_THEME_LIGHT: &str = "Light";
 pub const BTN_THEME_DARK: &str = "Dark";
@@ -38,13 +38,56 @@ pub const BTN_APPLY_RELOCATE: &str = "Update path";
 pub const BTN_CANCEL: &str = "Cancel";
 pub const BTN_SAVE_EXCLUSIONS: &str = "Save exclusions";
 pub const BTN_ADD_AND_SCAN: &str = "Add & scan";
+pub const BTN_CONNECT_GITHUB: &str = "Connect GitHub";
+pub const BTN_DISCONNECT: &str = "Disconnect";
+pub const BTN_LINK_REPO: &str = "Link repo";
+pub const BTN_UNLINK_REPO: &str = "Unlink";
+pub const BTN_MARK_READ: &str = "Mark read";
+pub const BTN_MARK_ALL_READ: &str = "Mark all read";
+pub const BTN_CLEAR_LOCAL_DATA: &str = "Clear local data";
+pub const BTN_CONFIRM_CLEAR: &str = "Confirm clear cached data";
+pub const BTN_DISMISS: &str = "Dismiss";
+pub const BTN_STOP_MONITORING: &str = "Stop monitoring";
+pub const BTN_MONITOR: &str = "Monitor";
+pub const BTN_REFRESH_REPO: &str = "Refresh";
+pub const LABEL_LINKED_REPO: &str = "Linked GitHub repo";
+pub const LABEL_UNLINKED: &str = "Unlinked";
+pub const LABEL_RATE_LIMIT: &str = "API rate limit";
+pub const LABEL_NOT_CHECKED: &str = "Not checked";
+pub const LABEL_NO_COMMITS: &str = "No commits observed";
+pub const LABEL_MONITORED: &str = "Monitored";
+pub const LABEL_PAUSED: &str = "Paused";
+pub const LABEL_PRIVATE: &str = "Private";
+pub const LABEL_PUBLIC: &str = "Public";
+pub const LABEL_ARCHIVED: &str = "Archived";
+pub const LABEL_FORK: &str = "Fork";
+pub const LABEL_SESSION_ONLY: &str = "Session-only memory";
+pub const LABEL_OS_KEYRING: &str = "Windows Credential Manager";
+pub const LABEL_CHECKOUT_WORKING: &str = "Working tree";
+pub const LABEL_CHECKOUT_WORKTREE: &str = "Linked worktree";
+pub const LABEL_CHECKOUT_BARE: &str = "Bare repository";
+pub const LABEL_CHECKOUT_SUBMODULE: &str = "Uninitialized submodule";
+pub const ACTIVITY_SEARCH_PLACEHOLDER: &str = "Filter by repository or ref";
+pub const ACTIVITY_SEARCH_A11Y: &str = "Filter activity observations by repository or ref";
+pub const EVENT_COMMIT_OBSERVED: &str = "Commit";
+pub const EVENT_HISTORY_REWRITTEN: &str = "Rewrite";
+pub const EVENT_TAG_ADDED: &str = "Tag added";
+pub const EVENT_TAG_MOVED: &str = "Tag moved";
+pub const EVENT_TAG_REMOVED: &str = "Tag removed";
+pub const EVENT_READ: &str = "Read";
+pub const EVENT_UNREAD: &str = "Unread";
+pub const SETTINGS_RATE_LIMIT_UNKNOWN: &str =
+    "API rate limit: unavailable until next GitHub response";
+pub const SETTINGS_OTHER_REPOS_HEADING: &str = "Discovered GitHub repositories";
+pub const SETTINGS_NO_REPOS: &str = "Connect a GitHub account to discover repositories.";
 
 pub const COL_REPOSITORY: &str = "Repository";
 pub const COL_BRANCH: &str = "Branch";
 pub const COL_WORKING_TREE: &str = "Working tree";
-pub const COL_REMOTE_COMPARE: &str = "Local tracking ref";
+pub const COL_REMOTE_COMPARE: &str = "Sync status";
 pub const COL_LATEST_COMMIT: &str = "Latest commit";
-pub const COL_CHECKED: &str = "Inspected";
+pub const COL_RECENT_TAG: &str = "Recent tag";
+pub const COL_CHECKED: &str = "Checked";
 pub const COL_ACTION: &str = "Action";
 
 pub const DOCK_TAB_DETAIL: &str = "Selected detail";
@@ -53,18 +96,25 @@ pub const DOCK_TAB_ACTIVITY: &str = "Activity";
 pub const DOCK_TAB_OPERATIONS: &str = "Operations";
 pub const DOCK_COLLAPSE: &str = "Hide dock";
 pub const DOCK_EXPAND: &str = "Show dock";
-pub const DOCK_NO_SELECTION: &str = "Select a checkout row to inspect its details.";
+pub const DOCK_NO_SELECTION: &str = "Select a row to inspect its details.";
 pub const DOCK_CHANGES_EMPTY: &str = "Working tree is clean.";
 pub const DOCK_CHANGES_LOADING: &str = "Reading changed files...";
 pub const DOCK_CHANGES_UNSUPPORTED: &str = "Changed-file listing is unavailable for this item.";
 
-pub const STATE_EMPTY_TITLE: &str = "No local checkouts yet";
-pub const STATE_EMPTY_BODY: &str = "Add a folder root to scan for Git checkouts and linked worktrees. No GitHub credential is required for local inspection.";
+pub const STATE_EMPTY_TITLE: &str = "No repositories or checkouts yet";
+pub const STATE_EMPTY_BODY: &str = "Add a local folder root to inspect checkouts offline, or connect a GitHub fine-grained token in Settings to monitor commits and tags.";
 pub const STATE_SCANNING_TITLE: &str = "Scanning selected folders";
-pub const STATE_NO_MATCH_TITLE: &str = "No matching checkouts";
+pub const STATE_NO_MATCH_TITLE: &str = "No matching rows";
 pub const STATE_NO_MATCH_BODY: &str =
-    "Adjust your search query or clear active filters to view all discovered checkouts.";
+    "Adjust your search query or clear active filters to view all rows.";
 pub const STATE_MISSING_NOTE: &str = "Folder not found. Relocate it to a new path or forget it from RepoPilot (files on disk are untouched).";
+pub const STATE_NO_NEW_TAGS: &str = "No new tags";
+pub const STATE_TAG_SCAN_INCOMPLETE: &str = "Tag scan incomplete";
+pub const STATE_UPSTREAM_MISSING: &str = "Upstream missing";
+pub const STATE_REMOTE_ONLY: &str = "Remote only";
+pub const STATE_OFFLINE: &str = "Offline";
+pub const STATE_PARTIAL_DATA: &str = "Partial data";
+pub const STATE_ACCESS_LOST: &str = "Access lost";
 
 pub const SCAN_ROOT_LABEL: &str = "Folder root path";
 pub const SCAN_ROOT_HINT: &str = "Example: C:\\dev";
@@ -73,22 +123,40 @@ pub const SCAN_ERRORS_HEADING: &str = "Paths skipped with errors";
 pub const SCAN_ROOTS_HEADING: &str = "Monitored folder roots";
 pub const SCAN_NO_ROOTS: &str = "No folder roots configured yet.";
 
-pub const ACTIVITY_SUBTITLE: &str =
-    "Unified commit and tag observation feed arrives in M2 (GitHub monitoring).";
+pub const ACTIVITY_SUBTITLE: &str = "Snapshot-based observations. A tag created and removed between checks can go unseen. Marking read never changes baselines.";
+pub const ACTIVITY_EMPTY: &str = "No new observations recorded yet. First successful checks establish a baseline without marking old history as new.";
+pub const ACTIVITY_FILTER_UNREAD: &str = "Unread only";
+pub const ACTIVITY_FILTER_ALL: &str = "All kinds";
+pub const ACTIVITY_FILTER_COMMITS: &str = "Commits";
+pub const ACTIVITY_FILTER_TAGS: &str = "Tags";
+pub const ACTIVITY_FILTER_REWRITES: &str = "Rewrites";
+
 pub const OPERATIONS_SUBTITLE: &str = "Push preview, confirmation, and recovery logs arrive in M3 (publishing gate remains disabled).";
 pub const SETTINGS_SUBTITLE: &str =
-    "Folder roots, exclusions, appearance, and privacy settings are saved locally in redb.";
+    "GitHub connections, folder roots, monitoring controls, appearance, and privacy.";
+pub const SETTINGS_CONNECTIONS_HEADING: &str = "GitHub connections (fine-grained PAT)";
+pub const SETTINGS_CONNECTIONS_SCOPE: &str = "Request metadata and contents read access for monitoring. Pushing (M3) requires contents write access. RepoPilot never requests organization administration privileges.";
+pub const SETTINGS_OWNER_LABEL: &str = "Owner scope (optional filter, e.g. acme)";
+pub const SETTINGS_TOKEN_LABEL: &str = "Fine-grained personal access token";
+pub const SETTINGS_TOKEN_HINT: &str = "github_pat_...";
+pub const SETTINGS_SESSION_FALLBACK: &str =
+    "Allow session-only memory fallback if Windows Credential Manager is locked";
+pub const SETTINGS_DISCONNECT_NOTE: &str = "Disconnecting removes the local credential and purges private cached metadata unique to that connection. It does not revoke the token on GitHub.";
+pub const SETTINGS_NO_CONNECTIONS: &str = "No GitHub connections configured yet.";
+pub const SETTINGS_MONITORING_HEADING: &str = "Monitoring controls";
+pub const SETTINGS_OFFLINE_TOGGLE: &str = "Offline mode (suspend network requests)";
+pub const SETTINGS_PAUSE_TOGGLE: &str = "Pause background polling (manual refresh stays enabled)";
 pub const SETTINGS_APPEARANCE: &str = "Appearance";
 pub const SETTINGS_SECURITY: &str = "Credentials and privacy";
-pub const SETTINGS_SECURITY_BODY: &str = "No GitHub credentials are requested or stored in M1. Cached local checkout metadata in redb is unencrypted and scoped to your OS account. Telemetry is off by default.";
+pub const SETTINGS_SECURITY_BODY: &str = "Tokens live only in Windows Credential Manager via keyring (or optional session-only memory). Cached private repo names and commit subjects in redb are unencrypted and scoped to your OS account. Telemetry is off by default.";
+pub const SETTINGS_CLEAR_DATA_NOTE: &str = "Clears cached inventory, observations, preferences, and stored credentials. Local checkout files and Git config are never touched.";
 pub const SETTINGS_PUBLISHING_GATE: &str = "Publishing transport gate";
 pub const SETTINGS_PUBLISHING_GATE_BODY: &str = "Live pushes remain disabled until M3 adds reqwest Policy::none() redirect preflight, WinHTTP bad-certificate tests, and disposable sandbox verification.";
 
 pub const RELOCATE_PLACEHOLDER: &str = "New checkout folder path";
 pub const RELOCATE_A11Y: &str = "New folder path for missing checkout";
 
-pub const SYNC_DISCLAIMER: &str =
-    "Compares local HEAD against local remote-tracking refs only (no network fetch in M1).";
+pub const SYNC_DISCLAIMER: &str = "Branch comparison uses local tracking refs updated by explicit Option A HTTPS comparison fetches when linked and online.";
 
 pub fn activity_nav_label(unread: usize) -> String {
     if unread > 0 {
@@ -103,7 +171,7 @@ pub fn row_a11y_label(repo: &str, branch: &str, sync_label: &str, dirty: &str) -
 }
 
 pub fn summary_counts(total: usize, ahead: usize, diverged: usize, modified: usize) -> String {
-    format!("{total} checkouts · {ahead} ahead · {diverged} diverged · {modified} modified")
+    format!("{total} items · {ahead} ahead · {diverged} diverged · {modified} modified")
 }
 
 #[cfg(test)]
@@ -114,14 +182,18 @@ mod tests {
     fn strings_avoid_em_dash() {
         let all = [
             APP_NAME,
-            M1_BANNER,
+            M2_BANNER,
             STATE_EMPTY_BODY,
             STATE_NO_MATCH_BODY,
             STATE_MISSING_NOTE,
             ACTIVITY_SUBTITLE,
+            ACTIVITY_EMPTY,
             OPERATIONS_SUBTITLE,
             SETTINGS_SUBTITLE,
+            SETTINGS_CONNECTIONS_SCOPE,
+            SETTINGS_DISCONNECT_NOTE,
             SETTINGS_SECURITY_BODY,
+            SETTINGS_CLEAR_DATA_NOTE,
             SETTINGS_PUBLISHING_GATE_BODY,
             SYNC_DISCLAIMER,
         ];

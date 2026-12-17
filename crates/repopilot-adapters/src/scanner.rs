@@ -343,6 +343,10 @@ fn make_unsupported_record(path: &Path, kind: CheckoutKind, reason: String) -> C
         is_hidden: false,
         last_inspected_at: Utc::now(),
         unsupported_reason: Some(reason),
+        linked_repo_id: None,
+        last_remote_check_at: None,
+        upstream_missing: false,
+        remote_sync_label: None,
     }
 }
 
@@ -392,6 +396,10 @@ pub fn inspect_checkout_path(path: &Path) -> Result<CheckoutRecord, PortError> {
                 "Bare repositories cannot be inspected for working-tree changes or published locally."
                     .to_owned(),
             ),
+            linked_repo_id: None,
+            last_remote_check_at: None,
+            upstream_missing: false,
+            remote_sync_label: None,
         });
     }
 
@@ -503,6 +511,10 @@ pub fn inspect_checkout_path(path: &Path) -> Result<CheckoutRecord, PortError> {
         is_hidden: false,
         last_inspected_at: Utc::now(),
         unsupported_reason: None,
+        linked_repo_id: None,
+        last_remote_check_at: None,
+        upstream_missing: false,
+        remote_sync_label: None,
     })
 }
 

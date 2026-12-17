@@ -1,6 +1,9 @@
 use chrono::{DateTime, Utc};
+use repopilot_domain::activity::ActivityKind;
 use repopilot_domain::checkout::{ChangedFileStatus, CheckoutKind, CheckoutRecord};
+use repopilot_domain::monitoring::{FailureCategory, GitHubRepoRecord, SourceSyncState};
 use repopilot_domain::sync::{SyncState, UnknownAncestryReason};
+use repopilot_strings as s;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -38,6 +41,108 @@ impl DockTab {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DashboardSelection {
+    Checkout(String),
+    RemoteRepo(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityKindFilter {
+    All,
+    Commits,
+    Tags,
+    Rewrites,
+}
+
+impl ActivityKindFilter {
+    pub fn matches(self, kind: &ActivityKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::Commits => matches!(kind, ActivityKind::CommitObserved),
+            Self::Tags => matches!(
+                kind,
+                ActivityKind::TagAdded | ActivityKind::TagMoved | ActivityKind::TagRemoved
+            ),
+            Self::Rewrites => matches!(kind, ActivityKind::HistoryRewritten),
+        }
+    }
+}
+
+pub fn format_activity_kind(kind: &ActivityKind) -> &'static str {
+    match kind {
+        ActivityKind::CommitObserved => s::EVENT_COMMIT_OBSERVED,
+        ActivityKind::HistoryRewritten => s::EVENT_HISTORY_REWRITTEN,
+        ActivityKind::TagAdded => s::EVENT_TAG_ADDED,
+        ActivityKind::TagMoved => s::EVENT_TAG_MOVED,
+        ActivityKind::TagRemoved => s::EVENT_TAG_REMOVED,
+    }
+}
+
+pub fn checkout_kind_label(kind: CheckoutKind) -> &'static str {
+    match kind {
+        CheckoutKind::WorkingTree => s::LABEL_CHECKOUT_WORKING,
+        CheckoutKind::LinkedWorktree => s::LABEL_CHECKOUT_WORKTREE,
+        CheckoutKind::BareRepository => s::LABEL_CHECKOUT_BARE,
+        CheckoutKind::UninitializedSubmodule => s::LABEL_CHECKOUT_SUBMODULE,
+    }
+}
+
+pub fn short_oid(oid: Option<&str>) -> &str {
+    match oid {
+        Some(full) if full.len() > 7 => &full[..7],
+        Some(full) if !full.is_empty() => full,
+        _ => "-",
+    }
+}
+
+pub fn format_recent_tag(repo: Option<&GitHubRepoRecord>) -> String {
+    let Some(r) = repo else {
+        return "-".to_owned();
+    };
+    if r.tag_scan_incomplete {
+        return s::STATE_TAG_SCAN_INCOMPLETE.to_owned();
+    }
+    match &r.latest_tag_name {
+        Some(name) if !name.is_empty() => name.clone(),
+        _ => s::STATE_NO_NEW_TAGS.to_owned(),
+    }
+}
+
+pub fn format_remote_status(
+    repo: &GitHubRepoRecord,
+    sync_state: Option<&SourceSyncState>,
+    offline: bool,
+) -> &'static str {
+    if offline {
+        return s::STATE_OFFLINE;
+    }
+    if let Some(st) = sync_state {
+        match st.failure_category {
+            Some(FailureCategory::Unauthorized)
+            | Some(FailureCategory::ForbiddenPolicy)
+            | Some(FailureCategory::NotFoundOrInaccessible) => return s::STATE_ACCESS_LOST,
+            Some(FailureCategory::PartialScan) => return s::STATE_PARTIAL_DATA,
+            Some(FailureCategory::Offline) => return s::STATE_OFFLINE,
+            Some(FailureCategory::RateLimited)
+            | Some(FailureCategory::RedirectRejected)
+            | Some(FailureCategory::NetworkError) => return s::STATE_PARTIAL_DATA,
+            None => {}
+        }
+    }
+    if repo.tag_scan_incomplete {
+        return s::STATE_TAG_SCAN_INCOMPLETE;
+    }
+    if repo.last_error.is_some() {
+        return s::STATE_PARTIAL_DATA;
+    }
+    if repo.monitored {
+        s::LABEL_MONITORED
+    } else {
+        s::LABEL_PAUSED
+    }
+}
+
 pub fn format_working_tree(record: &CheckoutRecord) -> String {
     if record.is_missing {
         return "Missing folder".to_owned();
@@ -71,6 +176,9 @@ pub fn format_sync_state(record: &CheckoutRecord) -> String {
     if record.is_missing {
         return "Missing".to_owned();
     }
+    if record.upstream_missing {
+        return s::STATE_UPSTREAM_MISSING.to_owned();
+    }
     if let Some(op) = &record.active_operation {
         return format!("In progress: {op}");
     }
@@ -82,7 +190,7 @@ pub fn format_sync_state(record: &CheckoutRecord) -> String {
         SyncState::UnbornBranch => "Unborn branch".to_owned(),
         SyncState::DetachedHead => "Detached HEAD".to_owned(),
         SyncState::NoUpstream => "No upstream".to_owned(),
-        SyncState::UpstreamMissing => "Upstream missing".to_owned(),
+        SyncState::UpstreamMissing => s::STATE_UPSTREAM_MISSING.to_owned(),
         SyncState::UnknownAncestry { reason } => match reason {
             UnknownAncestryReason::ShallowBoundary => "Unknown (shallow)".to_owned(),
             UnknownAncestryReason::NoCommonHistory => "Unknown (no base)".to_owned(),

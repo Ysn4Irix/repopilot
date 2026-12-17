@@ -18,7 +18,7 @@ The six-crate Cargo workspace enforces PRD section 5.1 boundaries at compile tim
 ## TLS Backends & Windows Build Toolchain (ADR-002)
 
 - **Native TLS confirmed:** `libgit2-sys v0.18.9+1.9.8` build log emits `cargo:rustc-link-lib=winhttp`, confirming Windows native WinHTTP TLS with zero OpenSSL DLL dependency. `reqwest v0.13.5` is configured with `native-tls` (`schannel`).
-- **Follow-up for M2:** `octocrab v0.55.5` default client currently pulls `rustls-ring` alongside `reqwest`'s `native-tls`. Consolidating onto one HTTP/TLS stack (`schannel` or `rustls`) will cut build times and binary size.
+- **Follow-up (carried past M2):** `octocrab v0.55.5` remains in `Cargo.toml` for the approved stack while `GitHubRestAdapter` uses `reqwest` directly for raw `ETag`, `Link`, and `x-ratelimit-*` headers and `Policy::none()`. Consolidating onto one HTTP/TLS stack (`schannel` or `rustls`) remains a follow-up before M4 to reduce binary size and build time.
 - **Windows GNU linker trap:** On machines where both LLVM-MinGW (`clang` / `compiler-rt`) and WinLibs GCC (`libgcc` / `libgcc_eh`) are installed, `x86_64-pc-windows-gnu` requires WinLibs GCC `mingw64\bin` ahead of LLVM-MinGW in `PATH`. CI runs on `windows-latest` MSVC.
 
 ## `libgit2` Push Negotiation OID Ordering (ADR-003)
@@ -78,13 +78,22 @@ Measured on Windows 11 x64 (`12` logical cores) running `target/release/repopilo
 
 - **UIA focus-order follow-up (resolved in M1):** Moved the Context Dock inline after the table inside `CentralPanel` (no `Panel::bottom` before `CentralPanel`) so AccessKit/Narrator traverses Title -> Nav -> Filters/Search -> Table -> Context Dock.
 - **M1 runtime measurement (live `redb` + `notify` + `git2` worker wired):** `79.18 MB` working set RAM (t=0 s and t=6 s), `0.043%` idle CPU (6 s, 12 cores), `cache.redb` created cleanly under isolated `%LOCALAPPDATA%\RepoPilot\`, `26` clean UIA nodes on first-launch empty onboarding, `CLOSED_CLEAN: True`. Binary grew from `22.1 MB` (M0 UI shell, adapters dead-code-stripped) to `36.3 MB` (`dist/repopilot-win64-m1.zip`: `12,021,425` B, SHA-256 `D318B805D70AE5280FD33E19EF8128020D4C7A6D6C1D8B4186D1C64CEDEEED18`) now that `git2`, `redb`, and `notify` are actively linked.
-- **Remaining manual checks:** Interactive Narrator speech pass (including populated table rows and Push modal in M3), Windows junction-cycle fixture on elevated/Developer Mode Windows, 100%/150%/200% DPI visual check, and clean second-VM OpenGL GUI launch (`M4`).
+- **M2 runtime measurement (GitHub REST monitoring + Tokio runtime + Activity/Settings wired):** `79.76 MB` working set RAM (t=0 s and t=6 s), `0%` idle CPU (6 s, 12 cores), `cache.redb` created cleanly under isolated `%LOCALAPPDATA%\RepoPilot\`, `CLOSED_CLEAN: True`. UIA trees verified across Dashboard (`27`), Activity (`21`), Operations (`13`), and Settings (`46`) including AccessKit labels for `Owner scope`, `Fine-grained personal access token`, and `Excluded directory names`. `target/release/repopilot-desktop.exe`: `37,633,316` B (~35.9 MB); `dist/repopilot-win64-m2.zip`: `12,458,479` B (~11.9 MB), SHA-256 `87F74207067CF374C51A0AC9EF5322144002ED388C321C1E544C78E799E23A0C`; `objdump -p` imports built-in Windows DLLs only (`WINHTTP.dll`, `OPENGL32.dll`, `uiautomationcore.dll`, etc.).
+- **Remaining manual checks:** Interactive Narrator speech pass (including populated table rows and Push modal in M3), live `api.github.com` 235-repo/org PAT onboarding and pending-approval check, live Windows Credential Manager locked-vault check, NTFS junction-cycle test on a real junction, 100%/150%/200% DPI visual check, `NFR-05` active-edit-to-render timing, and clean second-VM OpenGL GUI launch (`M4`).
 
 ## Log Sanitization & Credential Storage (ADR-008)
 
 - `LogSanitizer` redacts registered PAT values, `Bearer`/`token`/`Basic` header values, and embedded URL credentials including key-value prefixes such as `url=https://user:pw@host` (caught by M0 unit test).
 - `CredentialBroker` stores secrets via `keyring v4.2.0` (Windows Credential Manager) with explicit opt-in fallback to `Zeroizing<String>` session-only memory; manual `Debug` impl never prints secret contents.
 - `redb v5.0.1` commits snapshots and derived events in a single write transaction, records `schema_version`, creates a backup before version mismatches, and rejects corrupt files without panicking.
+
+## M2 Disconnect Purge & Retention (ADR-009)
+
+- Disconnecting a GitHub connection removes its stored credential via `CredentialBroker::clear`, drops its `ConnectionRecord` and `GitHubRepoRecord` rows, deletes private-repo `ActivityEvent` rows unique to that connection, removes matching `branch_snapshots`, `tag_snapshots`, and `sync_states` entries in `redb` (`purge_repo_snapshots_and_sync`), and clears `linked_repo_id` / `remote_sync_label` on affected checkouts without modifying local files or Git config (`SEC-06`).
+- `ClearLocalData` clears all cached `redb` tables (preserving `meta.schema_version`) and removes credentials from `CredentialBroker` while leaving local checkout directories untouched (`SEC-05`).
+- Activity events expire after 90 days and cached commit summaries cap at 500 per repository (`enforce_retention`).
+- `AppCommand::connect_github` moves the UI's plaintext token buffer directly into `Zeroizing<String>` via `std::mem::take`, and `AppCommand`'s manual `Debug` implementation prints `"[REDACTED]"`.
+- `AppPreferences` persists `offline_mode` and `background_paused` with `#[serde(default)]` for M1 `cache.redb` backward compatibility.
 
 ## PRD Section 10 Gate Check #1
 
