@@ -1,0 +1,55 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/repopilot-domain",
+  "crates/repopilot-strings",
+  "crates/repopilot-app",
+  "crates/repopilot-adapters",
+  "crates/repopilot-ui",
+  "crates/repopilot-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+
+[workspace.dependencies]
+repopilot-domain = { path = "crates/repopilot-domain" }
+repopilot-strings = { path = "crates/repopilot-strings" }
+repopilot-app = { path = "crates/repopilot-app" }
+repopilot-adapters = { path = "crates/repopilot-adapters" }
+repopilot-ui = { path = "crates/repopilot-ui" }
+
+anyhow = "1.0.105"
+chrono = { version = "0.4.46", features = ["serde"] }
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "system_fonts", "wgpu"] }
+egui = "0.38.1"
+egui_extras = { version = "0.38.1", default-features = false }
+git2 = { version = "0.21.0", default-features = false, features = ["https", "vendored-libgit2"] }
+hex = "0.4.3"
+keyring = "4.2.0"
+notify = "9.0.0"
+octocrab = { version = "0.55.5", default-features = false, features = ["rustls", "rustls-ring", "rustls-webpki-tokio", "timeout", "tracing", "default-client"] }
+redb = "5.0.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "charset", "http2", "json"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["fmt", "env-filter"] }
+url = "2.5.9"
+zeroize = { version = "1.9.2", features = ["derive"] }

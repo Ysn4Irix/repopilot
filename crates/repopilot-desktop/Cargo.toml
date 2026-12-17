@@ -1,0 +1,18 @@
+[package]
+name = "repopilot-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+repopilot-adapters.workspace = true
+repopilot-app.workspace = true
+repopilot-strings.workspace = true
+repopilot-ui.workspace = true
+tracing.workspace = true
+eframe.workspace = true

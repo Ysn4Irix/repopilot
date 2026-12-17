@@ -1,0 +1,18 @@
+[package]
+name = "repopilot-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui_extras.workspace = true
+repopilot-app.workspace = true
+repopilot-domain.workspace = true
+repopilot-strings.workspace = true

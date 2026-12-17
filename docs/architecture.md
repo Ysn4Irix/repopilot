@@ -1,0 +1,74 @@
+# RepoPilot Architecture & M0 ADRs
+
+Recorded at Milestone M0 exit review on branch `feature/m0-validation` (2026-12-17).
+
+## Workspace Dependency Graph (ADR-001)
+
+The six-crate Cargo workspace enforces PRD section 5.1 boundaries at compile time:
+
+- `repopilot-domain` (no internal deps): pure models and rules (`identity`, `sync`, `activity`, `push`, `freshness`).
+- `repopilot-strings` (no internal deps): centralized UI text catalog (`AGENTS.md` UI Text Management).
+- `repopilot-app` -> `repopilot-domain`: port traits, `PushCoordinator` (one-shot preview consumption + pre-send drift check + post-push verification), and `GenerationGate`.
+- `repopilot-adapters` -> `repopilot-domain`, `repopilot-app`: `redb`, `keyring`, `git2`, `reqwest`/`octocrab`, `notify`, sanitized rotating logs, and test doubles.
+- `repopilot-ui` -> `repopilot-domain`, `repopilot-app`, `repopilot-strings`: `eframe`/`egui`/`egui_extras` implementing [DESIGN.md](../DESIGN.md) (Moss Console).
+- `repopilot-desktop` -> `repopilot-app`, `repopilot-adapters`, `repopilot-ui`, `repopilot-strings`.
+
+**Verified:** `cargo tree -p repopilot-ui --depth 2` confirms zero dependency on `git2`, `octocrab`, `reqwest`, `redb`, or `keyring`.
+
+## TLS Backends & Windows Build Toolchain (ADR-002)
+
+- **Native TLS confirmed:** `libgit2-sys v0.18.9+1.9.8` build log emits `cargo:rustc-link-lib=winhttp`, confirming Windows native WinHTTP TLS with zero OpenSSL DLL dependency. `reqwest v0.13.5` is configured with `native-tls` (`schannel`).
+- **Follow-up for M2:** `octocrab v0.55.5` default client currently pulls `rustls-ring` alongside `reqwest`'s `native-tls`. Consolidating onto one HTTP/TLS stack (`schannel` or `rustls`) will cut build times and binary size.
+- **Windows GNU linker trap:** On machines where both LLVM-MinGW (`clang` / `compiler-rt`) and WinLibs GCC (`libgcc` / `libgcc_eh`) are installed, `x86_64-pc-windows-gnu` requires WinLibs GCC `mingw64\bin` ahead of LLVM-MinGW in `PATH`. CI runs on `windows-latest` MSVC.
+
+## `libgit2` Push Negotiation OID Ordering (ADR-003)
+
+In `git2 v0.21.0` (`src/push_update.rs`), `PushUpdate` fields are counter-intuitive:
+
+- `src()` returns the **current target OID on the remote** (`Oid::ZERO_SHA1` if the remote branch does not exist).
+- `dst()` returns the **proposed new target OID** from the local branch.
+
+Our M0 bare-repo integration test (`guarded_push_cancels_on_stale_remote_and_succeeds_on_exact_match`) caught the swapped interpretation immediately. Both stale-remote abort (`NegotiationAborted`) and exact-match fast-forward (`ServerAccepted`) now pass against a real local bare repository.
+
+## HTTP 304 vs Redirect Policy (ADR-004)
+
+`reqwest::StatusCode::is_redirection()` returns `true` for the entire `3xx` range, including `304 Not Modified`. `GitHubRestAdapter::fetch_repos_page` must check `StatusCode::NOT_MODIFIED` **before** rejecting redirects (`301`/`302`/`303`/`307`/`308`). Caught and fixed during M0 mock-server verification (`handles_pagination_304_redirect_and_rate_limit`).
+
+## Publishing Stop-Condition Gate (ADR-005)
+
+**Decision:** Live publishing remains **disabled** in M0 (confirm button rendered disabled in `repopilot-ui`) until all remaining `PUSH-04`/`SEC-03` checks pass in M3:
+
+1. Live HTTPS push and per-ref rejection test against a disposable GitHub sandbox repository with a fine-grained PAT.
+2. Verified invalid-certificate rejection and cross-origin redirect rejection under `libgit2`'s Windows WinHTTP transport (not only `reqwest`).
+3. Explicit `FETCH_HEAD` file-delta test and policy decision for `GIT-03` comparison fetches.
+
+## Option A SSH Comparison Fetches (ADR-006)
+
+- Local checkouts using SSH remotes are normalized for display matching (`normalize_github_remote`) and read-only comparison refs are fetched over the verified GitHub HTTPS URL using the connection credential (`fetch_comparison_ref`), with `AutotagOption::None` and `FetchPrune::Off`.
+- `comparison_fetch_preserves_local_tags_branches_and_worktree` verified via SHA-256 snapshot hashing that local branches, local tags, and working-tree files are unchanged during comparison fetches.
+- Publishing remains strictly HTTPS-only in v1.0.
+
+## Portable Packaging & DLL Audit (ADR-007)
+
+Measured from `cargo build --release --locked` on `x86_64-pc-windows-gnu`:
+
+- `target/release/repopilot-desktop.exe`: `32,818,654` bytes (~31.3 MB, default unstripped release profile).
+- `dist/repopilot-win64-m0.zip`: `10,617,781` bytes (~10.1 MB), SHA-256 `82F8FA0FEBD9D445F49CFE5542B1E5B4C268D9DCC2EA844A928327EA3A788DE1`.
+- `objdump -p` confirmed **only built-in Windows system DLLs** are imported (no `libgcc_s_seh-1.dll`, `libwinpthread-1.dll`, `libstdc++-6.dll`, OpenSSL DLLs, or VC++ redistributable). Includes `uiautomationcore.dll` (AccessKit for Windows Narrator) and `dwrite.dll` (system fonts via `egui_system_font_provider`, avoiding redistribution of proprietary Windows font files).
+- Clean-`PATH` smoke test (`PATH=C:\Windows\System32;C:\Windows`) exited `0` for both `--version` (`repopilot 0.1.0`) and `--self-check` (`repopilot self-check ok (theme=moss-console, preview_rows=500, ui_ready=true)`).
+
+## Log Sanitization & Credential Storage (ADR-008)
+
+- `LogSanitizer` redacts registered PAT values, `Bearer`/`token`/`Basic` header values, and embedded URL credentials including key-value prefixes such as `url=https://user:pw@host` (caught by M0 unit test).
+- `CredentialBroker` stores secrets via `keyring v4.2.0` (Windows Credential Manager) with explicit opt-in fallback to `Zeroizing<String>` session-only memory; manual `Debug` impl never prints secret contents.
+- `redb v5.0.1` commits snapshots and derived events in a single write transaction, records `schema_version`, creates a backup before version mismatches, and rejects corrupt files without panicking.
+
+## PRD Section 10 Gate Check #1
+
+| Assumption | Status after M0 | Follow-up gate |
+| --- | --- | --- |
+| 500 repos / 100 checkouts scale | 500-row virtualized `egui_extras` table fixture built; interactive latency benchmark pending M4 (`T14`) | M1 / M4 |
+| Fine-grained PATs per owner | `CredentialBroker` + `keyring` verified; live org/pending-approval onboarding test pending disposable sandbox | M2 |
+| HTTPS-only push (SSH matched) | Option A fetch & URL validation implemented; live WinHTTP redirect/cert test pending | M3 |
+| Single-repo push before v1.1 bulk | `PushCoordinator` enforces single-ref, one-shot preview consumption | M3 |
+| Active-window monitoring only | No tray/service dependencies added | v1.1 |

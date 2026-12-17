@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Format, Clippy, Test, Release Build
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --workspace --locked
+
+      - name: Build locked release binary
+        run: cargo build --release --locked
+
+      - name: Package portable zip
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'push'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/repopilot-win64 | Out-Null
+          Copy-Item target/release/repopilot-desktop.exe dist/repopilot-win64/repopilot.exe
+          Copy-Item README.md dist/repopilot-win64/README.md
+          Copy-Item LICENSE dist/repopilot-win64/LICENSE -ErrorAction SilentlyContinue
+          Compress-Archive -Path dist/repopilot-win64/* -DestinationPath dist/repopilot-win64.zip -Force
+          $hash = (Get-FileHash -Algorithm SHA256 dist/repopilot-win64.zip).Hash
+          "$hash  repopilot-win64.zip" | Out-File -Encoding utf8 dist/repopilot-win64.zip.sha256
+
+      - name: Upload portable artifact
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: repopilot-win64-portable
+          path: |
+            dist/repopilot-win64.zip
+            dist/repopilot-win64.zip.sha256
+
+  supply-chain:
+    name: Dependency Review & Cargo Deny
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Dependency review
+        if: github.event_name == 'pull_request'
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+
+      - name: Run cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+
+  release:
+    name: Publish Tag Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [check, supply-chain]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download portable artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: repopilot-win64-portable
+          path: dist
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/repopilot-win64.zip dist/repopilot-win64.zip.sha256 --title "${GITHUB_REF_NAME}" --generate-notes

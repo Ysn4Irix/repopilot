@@ -6,9 +6,9 @@ Local-first Windows 11 desktop dashboard for managing many GitHub repositories a
 
 ## Requirements (for building from source)
 
-- Rust stable (`rustc` 1.99+ verified on `x86_64-pc-windows-gnu`; MSVC CI target planned)
-- C compiler for vendored `libgit2` (for example `llvm-mingw` UCRT on Windows GNU or MSVC Build Tools on Windows MSVC)
-- End users of the packaged portable `.zip` do **not** need Git, Node.js, Python, or a database server installed.
+- Rust stable (`rustc` 1.99+ verified on `x86_64-pc-windows-gnu`; MSVC CI target configured)
+- C compiler for vendored `libgit2` (on Windows GNU, ensure WinLibs GCC `mingw64\bin` precedes LLVM-MinGW in `PATH` because `x86_64-pc-windows-gnu` links `libgcc`/`libgcc_eh`; MSVC Build Tools on Windows MSVC)
+- End users of the packaged portable `.zip` do **not** need Git, Node.js, Python, or a database server installed (verified against built-in Windows DLL imports only).
 
 ## Workspace layout
 
@@ -34,4 +34,4 @@ cargo build --release --locked
 - Visual design tokens: [DESIGN.md](DESIGN.md)
 - v1.0 implementation plan: [docs/plans/repopilot-v1.md](docs/plans/repopilot-v1.md)
 - CI/CD workflow: [docs/ci-cd.md](docs/ci-cd.md)
-- Architecture & ADRs: `docs/architecture.md` (added at M0 exit)
+- Architecture & ADRs: [docs/architecture.md](docs/architecture.md)
