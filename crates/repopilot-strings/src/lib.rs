@@ -166,6 +166,8 @@ pub const BTN_PREV_PAGE: &str = "Previous";
 pub const BTN_NEXT_PAGE: &str = "Next";
 pub const BTN_VIEW_DIFF: &str = "View diff";
 pub const BTN_COPY_DIAGNOSTIC: &str = "Copy sanitized diagnostic";
+pub const BTN_REFRESH_LOGS: &str = "Load recent logs";
+pub const OPERATIONS_LOGS_EMPTY: &str = "No diagnostic log entries loaded yet.";
 
 pub const PUSH_REVIEW_TITLE: &str = "Review push plan";
 pub const PUSH_BLOCKED_TITLE: &str = "Push blocked";

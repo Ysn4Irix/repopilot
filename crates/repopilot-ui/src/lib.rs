@@ -56,6 +56,7 @@ pub struct RepoPilotApp {
     activity_events: Vec<ActivityEvent>,
     sync_states: Vec<SourceSyncState>,
     operations: Vec<OperationRecord>,
+    diagnostic_log_lines: Vec<String>,
     offline: bool,
     background_paused: bool,
     rate_remaining: Option<u32>,
@@ -127,6 +128,7 @@ impl RepoPilotApp {
             activity_events: Vec::new(),
             sync_states: Vec::new(),
             operations: Vec::new(),
+            diagnostic_log_lines: Vec::new(),
             offline: false,
             background_paused: false,
             rate_remaining: None,
@@ -383,6 +385,9 @@ impl RepoPilotApp {
                 AppEvent::OperationsUpdated { operations } => {
                     self.operations = operations;
                 }
+                AppEvent::DiagnosticsLoaded { lines } => {
+                    self.diagnostic_log_lines = lines;
+                }
                 AppEvent::DataCleared => {
                     self.prefs = AppPreferences::default();
                     self.exclusions_input = self.prefs.exclusions.join(", ");
@@ -404,6 +409,7 @@ impl RepoPilotApp {
                     self.loaded_push_diff = None;
                     self.push_blocked_dialog = None;
                     self.push_in_flight_preview_id = None;
+                    self.diagnostic_log_lines.clear();
                     self.confirm_clear_data = false;
                     self.last_error = None;
                 }
@@ -2300,9 +2306,21 @@ impl RepoPilotApp {
                     .desired_width(f32::INFINITY)
                     .interactive(false),
             );
-            if ui.button(s::BTN_COPY_DIAGNOSTIC).clicked() {
-                ui.ctx().copy_text(diag_text);
-                self.status_note = "Sanitized diagnostic copied".to_owned();
+            ui.horizontal(|ui| {
+                if ui.button(s::BTN_REFRESH_LOGS).clicked() {
+                    self.send(AppCommand::LoadDiagnostics);
+                }
+                if ui.button(s::BTN_COPY_DIAGNOSTIC).clicked() {
+                    ui.ctx().copy_text(diag_text);
+                    self.status_note = "Sanitized diagnostic copied".to_owned();
+                }
+            });
+            if self.diagnostic_log_lines.is_empty() {
+                ui.label(
+                    RichText::new(s::OPERATIONS_LOGS_EMPTY)
+                        .small()
+                        .color(t.muted),
+                );
             }
         });
 
@@ -2339,6 +2357,12 @@ impl RepoPilotApp {
                 op.phase,
                 op.outcome
             ));
+        }
+        if !self.diagnostic_log_lines.is_empty() {
+            lines.push("--- recent sanitized logs ---".to_owned());
+            for entry in self.diagnostic_log_lines.iter().take(50) {
+                lines.push(entry.clone());
+            }
         }
         lines.join("\n")
     }

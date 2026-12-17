@@ -439,6 +439,10 @@ impl WorkerContext {
             AppCommand::ReconcileOperation { operation_id } => {
                 self.reconcile_operation(&operation_id);
             }
+            AppCommand::LoadDiagnostics => {
+                let lines = self.logger.read_recent_sanitized(&self.sanitizer, 100);
+                self.emit_event(AppEvent::DiagnosticsLoaded { lines });
+            }
             AppCommand::RefreshGitHubAll => {
                 self.refresh_github_all(true, Utc::now());
             }

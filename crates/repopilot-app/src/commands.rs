@@ -62,6 +62,7 @@ pub enum AppCommand {
     ReconcileOperation {
         operation_id: String,
     },
+    LoadDiagnostics,
     RefreshGitHubAll,
     RefreshGitHubRepo {
         repo_id: u64,
@@ -149,6 +150,7 @@ impl fmt::Debug for AppCommand {
                 .debug_struct("ReconcileOperation")
                 .field("operation_id", operation_id)
                 .finish(),
+            Self::LoadDiagnostics => f.write_str("LoadDiagnostics"),
             Self::LoadCached => f.write_str("LoadCached"),
             Self::ScanRoots { roots, .. } => {
                 f.debug_struct("ScanRoots").field("roots", roots).finish()
@@ -275,6 +277,9 @@ pub enum AppEvent {
     },
     OperationsUpdated {
         operations: Vec<OperationRecord>,
+    },
+    DiagnosticsLoaded {
+        lines: Vec<String>,
     },
     DataCleared,
     StatusNotice(String),

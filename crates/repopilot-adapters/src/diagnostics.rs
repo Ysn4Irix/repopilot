@@ -111,6 +111,37 @@ impl RotatingLogWriter {
         Ok(path)
     }
 
+    /// Reads the newest diagnostic lines across rotating daily logs and re-sanitizes each line (SEC-07).
+    pub fn read_recent_sanitized(&self, sanitizer: &LogSanitizer, max_lines: usize) -> Vec<String> {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut log_files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("repopilot-") && n.ends_with(".log"))
+            })
+            .collect();
+        log_files.sort();
+        log_files.reverse();
+
+        let mut collected = Vec::new();
+        for path in log_files {
+            if let Ok(content) = fs::read_to_string(&path) {
+                for line in content.lines().rev() {
+                    collected.push(sanitizer.sanitize(line));
+                    if collected.len() >= max_lines {
+                        return collected;
+                    }
+                }
+            }
+        }
+        collected
+    }
+
     fn prune_expired(&self, now: DateTime<Utc>) -> std::io::Result<()> {
         let cutoff = now.date_naive() - Duration::days(self.retention_days);
         for entry in fs::read_dir(&self.dir)? {
