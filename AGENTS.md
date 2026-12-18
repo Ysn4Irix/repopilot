@@ -68,7 +68,7 @@ Local commits and local repository maintenance need no approval. These need expl
 <!-- Fill in during project setup. Keep it accurate when commands or the stack change. Detect values from the repository; never guess. -->
 
 - **Purpose:** Local-first Windows 11 desktop dashboard for monitoring GitHub repositories (commits and tags), inspecting local checkouts, and safely pushing a single tracked HTTPS branch
-- **Stack / runtime:** Rust (2024 edition) · `eframe`/`egui`/`egui_extras` · `git2` (vendored `libgit2`) · `octocrab`/`reqwest` (`rustls`) · `tokio` · `redb`/`serde` · `notify` · `keyring` · `tracing`/`thiserror`/`anyhow`
+- **Stack / runtime:** Rust (2024 edition) · `eframe`/`egui`/`egui_extras` (`glow`) · `git2` (vendored `libgit2` / WinHTTP) · `reqwest` (`native-tls`/`schannel`) · `tokio` · `redb`/`serde` · `notify` · `keyring` · `tracing`/`thiserror`/`anyhow`
 - **Package manager:** Cargo (`Cargo.lock` committed; multi-crate workspace)
 - **Commands:** install `cargo fetch --locked` · dev `cargo run -p repopilot-desktop` · test `cargo test --workspace` · lint `cargo clippy --workspace --all-targets -- -D warnings` · typecheck `cargo check --workspace --all-targets` · format `cargo fmt --all -- --check` · build `cargo build --release --locked`
 - **Environment:** variables are documented in `.env.example`; real values live in an untracked `.env` (runtime GitHub tokens live only in Windows Credential Manager via `keyring`, never in `.env`, `redb`, or logs)

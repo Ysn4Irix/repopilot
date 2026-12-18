@@ -14,7 +14,6 @@ git2.workspace = true
 hex.workspace = true
 keyring.workspace = true
 notify.workspace = true
-octocrab.workspace = true
 redb.workspace = true
 repopilot-app.workspace = true
 repopilot-domain.workspace = true

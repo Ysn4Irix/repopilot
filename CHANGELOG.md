@@ -19,7 +19,9 @@ All notable changes to RepoPilot are documented in this file. Format follows [Ke
 - Switched `eframe` rendering backend from `wgpu` to `glow`, reducing idle working-set RAM from `307.07 MB` to `~80 MB` (`NFR-04`).
 - Added missing AccessKit labels for `Owner scope`, `Fine-grained personal access token`, and `Excluded directory names`.
 
+### Removed
+- Removed unused `octocrab` dependency (`Cargo.toml` and `crates/repopilot-adapters/Cargo.toml`), consolidating GitHub REST onto `reqwest` (`native-tls`/`schannel`) and dropping `aws-lc-sys`, `aws-lc-rs`, and `47` Windows x64 crates from `cargo metadata` (`321` -> `274`).
+
 ### Known Limitations
 - Publishing supports a single existing tracked branch over `https://github.com/` only. SSH pushes, bulk pushes (v1.1), tag creation/publishing (v1.2+), and new branch publishing are not included in v0.1.0.
-- `octocrab` remains in `Cargo.toml` alongside `reqwest`; consolidating onto a single HTTP/TLS stack is planned post-RC.
 - External/manual acceptance items still open before public GA sign-off are tracked in [docs/plans/repopilot-v1.md](docs/plans/repopilot-v1.md) and [docs/benchmarks-m4.md](docs/benchmarks-m4.md).

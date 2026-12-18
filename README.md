@@ -51,7 +51,7 @@ RepoPilot uses fine-grained personal access tokens scoped per owner (`Settings >
 - `crates/repopilot-domain`: Pure domain types, identity rules, commit-graph classification, activity transitions, freshness, and push state machine (no I/O).
 - `crates/repopilot-strings`: Centralized user-facing text catalog.
 - `crates/repopilot-app`: Application services and port traits.
-- `crates/repopilot-adapters`: Real adapters (`git2`, `reqwest`/`octocrab`, `redb`, `keyring`, `notify`, sanitized rotating logs) plus test doubles and `bench_t14`.
+- `crates/repopilot-adapters`: Real adapters (`git2`, `reqwest`, `redb`, `keyring`, `notify`, sanitized rotating logs) plus test doubles and `bench_t14`.
 - `crates/repopilot-ui`: `eframe`/`egui`/`egui_extras` presentation layer consuming [DESIGN.md](DESIGN.md) tokens and `repopilot-strings`.
 - `crates/repopilot-desktop`: Desktop binary composition root and portable packaging target.
 
