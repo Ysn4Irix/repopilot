@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="RepoPilot icon">
+  <!-- Moss Console tile (Concept 1: Branch Compass) -->
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#CDD4C8"/>
+  <rect x="22" y="22" width="212" height="212" rx="46" fill="#FCFDFA"/>
+  <!-- Right curved Git branch arm -->
+  <path d="M 103 136 C 141 136 168 120 168 94" fill="none" stroke="#245E3E" stroke-width="15" stroke-linecap="round"/>
+  <!-- Vertical main stem -->
+  <line x1="103" y1="136" x2="103" y2="196" stroke="#1A221C" stroke-width="16" stroke-linecap="round"/>
+  <!-- Split diamond compass needle -->
+  <polygon points="103,44 74,90 103,128" fill="#1A221C"/>
+  <polygon points="103,44 132,90 103,128" fill="#245E3E"/>
+  <!-- Commit nodes -->
+  <circle cx="103" cy="136" r="19" fill="#1A221C"/>
+  <circle cx="103" cy="196" r="19" fill="#1A221C"/>
+  <circle cx="168" cy="94" r="19" fill="#245E3E"/>
+</svg>

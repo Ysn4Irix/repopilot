@@ -1,3 +1,5 @@
+<img src="assets/repopilot-icon.svg" alt="RepoPilot icon" width="64" height="64">
+
 # RepoPilot
 
 Local-first Windows 11 x64 desktop dashboard for monitoring GitHub repositories (commits and tags), inspecting local Git checkouts, and publishing existing tracked HTTPS branches with explicit review before anything leaves your machine. Built in Rust with `eframe`/`egui` (`glow`), `git2` (vendored `libgit2` over WinHTTP), `reqwest` (`native-tls`/Schannel), `tokio`, `redb`, `notify`, `keyring`, and `jiff`.
