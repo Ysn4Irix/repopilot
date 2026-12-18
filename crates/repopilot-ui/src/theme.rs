@@ -108,6 +108,7 @@ impl MossTokens {
 pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     let mut style = Style {
         visuals: build_visuals(mode),
+        animation_time: 0.18,
         ..(*ctx.global_style()).clone()
     };
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
@@ -122,6 +123,144 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
             ctx.set_theme(egui::ThemePreference::Dark);
         }
     }
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix =
+        |x: u8, y: u8| -> u8 { (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8 };
+    Color32::from_rgba_unmultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ButtonAnimState {
+    hovered: bool,
+    focused: bool,
+}
+
+/// Renders a button with a calm 180 ms cubic-out background fade, zero layout jump,
+/// and a preserved keyboard focus ring.
+pub fn smooth_button(
+    ui: &mut egui::Ui,
+    text: impl Into<egui::WidgetText>,
+    base_fill: Color32,
+    hover_fill: Color32,
+    border: Color32,
+    focus_border: Color32,
+    enabled: bool,
+) -> egui::Response {
+    let anim_id = ui.next_auto_id().with("rp_btn_anim");
+    let prev = ui
+        .ctx()
+        .data(|d| d.get_temp::<ButtonAnimState>(anim_id).unwrap_or_default());
+    let hover_t = ui
+        .ctx()
+        .animate_bool_responsive(anim_id, enabled && prev.hovered);
+    let bg = if enabled {
+        lerp_color(base_fill, hover_fill, hover_t)
+    } else {
+        base_fill
+    };
+    let stroke = if enabled && prev.focused {
+        Stroke::new(1.5, focus_border)
+    } else {
+        Stroke::new(1.0, border)
+    };
+    let resp = ui.add_enabled(enabled, egui::Button::new(text).fill(bg).stroke(stroke));
+    let next = ButtonAnimState {
+        hovered: resp.hovered(),
+        focused: resp.has_focus(),
+    };
+    if next != prev {
+        ui.ctx().data_mut(|d| d.insert_temp(anim_id, next));
+        ui.ctx().request_repaint();
+    }
+    resp
+}
+
+/// Standard secondary surface button with smooth hover transition.
+pub fn secondary_button(
+    ui: &mut egui::Ui,
+    t: MossTokens,
+    label: impl Into<String>,
+) -> egui::Response {
+    smooth_button(
+        ui,
+        egui::RichText::new(label.into()).color(t.ink),
+        t.surface,
+        t.hover,
+        t.control_border,
+        t.focus,
+        true,
+    )
+}
+
+/// Standard secondary button that honors enabled state and disabled contrast tokens.
+pub fn secondary_button_enabled(
+    ui: &mut egui::Ui,
+    t: MossTokens,
+    label: impl Into<String>,
+    enabled: bool,
+) -> egui::Response {
+    let (bg, border, fg) = if enabled {
+        (t.surface, t.control_border, t.ink)
+    } else {
+        (t.disabled_bg, t.divider, t.disabled_fg)
+    };
+    smooth_button(
+        ui,
+        egui::RichText::new(label.into()).color(fg),
+        bg,
+        t.hover,
+        border,
+        t.focus,
+        enabled,
+    )
+}
+
+/// Primary moss-accent button with smooth hover transition.
+pub fn accent_button_enabled(
+    ui: &mut egui::Ui,
+    t: MossTokens,
+    label: impl Into<String>,
+    strong: bool,
+    enabled: bool,
+) -> egui::Response {
+    let (bg, border, fg) = if enabled {
+        (t.accent, t.accent, t.accent_fg)
+    } else {
+        (t.disabled_bg, t.divider, t.disabled_fg)
+    };
+    let mut rt = egui::RichText::new(label.into()).color(fg);
+    if strong {
+        rt = rt.strong();
+    }
+    smooth_button(ui, rt, bg, t.accent_hover, border, t.focus, enabled)
+}
+
+/// Interactive nav/filter/group toggle button with smooth hover transition.
+pub fn toggle_button(
+    ui: &mut egui::Ui,
+    t: MossTokens,
+    label: impl Into<String>,
+    active: bool,
+    strong: bool,
+) -> egui::Response {
+    let (bg, hover_bg, border, fg) = if active {
+        (t.accent, t.accent_hover, t.accent, t.accent_fg)
+    } else {
+        (t.surface, t.hover, t.control_border, t.ink)
+    };
+    let mut rt = egui::RichText::new(label.into()).color(fg);
+    if strong {
+        rt = rt.strong();
+    }
+    smooth_button(ui, rt, bg, hover_bg, border, t.focus, true)
 }
 
 fn build_visuals(mode: ThemeMode) -> Visuals {
@@ -146,23 +285,35 @@ fn build_visuals(mode: ThemeMode) -> Visuals {
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, t.ink);
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, t.divider);
     visuals.widgets.noninteractive.corner_radius = ctrl_radius;
+    visuals.widgets.noninteractive.expansion = 0.0;
 
     visuals.widgets.inactive.bg_fill = t.surface;
     visuals.widgets.inactive.weak_bg_fill = t.surface;
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, t.ink);
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, t.control_border);
     visuals.widgets.inactive.corner_radius = ctrl_radius;
+    visuals.widgets.inactive.expansion = 0.0;
 
+    // Keep stroke thickness constant and expansion at zero so controls never jump on hover.
     visuals.widgets.hovered.bg_fill = t.hover;
     visuals.widgets.hovered.weak_bg_fill = t.hover;
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, t.ink);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.5, t.focus);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, t.control_border);
     visuals.widgets.hovered.corner_radius = ctrl_radius;
+    visuals.widgets.hovered.expansion = 0.0;
 
     visuals.widgets.active.bg_fill = t.selected;
     visuals.widgets.active.weak_bg_fill = t.selected;
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, t.ink);
-    visuals.widgets.active.bg_stroke = Stroke::new(2.0, t.focus);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, t.focus);
     visuals.widgets.active.corner_radius = ctrl_radius;
+    visuals.widgets.active.expansion = 0.0;
+
+    visuals.widgets.open.bg_fill = t.hover;
+    visuals.widgets.open.weak_bg_fill = t.hover;
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0, t.ink);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0, t.focus);
+    visuals.widgets.open.corner_radius = ctrl_radius;
+    visuals.widgets.open.expansion = 0.0;
     visuals
 }

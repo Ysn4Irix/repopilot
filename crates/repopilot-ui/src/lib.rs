@@ -37,7 +37,10 @@ use state::{
     format_activity_kind, format_age, format_changed_status, format_recent_tag,
     format_remote_status, format_sync_state, format_working_tree, short_oid,
 };
-use theme::{MossTokens, ThemeMode, apply_theme};
+use theme::{
+    MossTokens, ThemeMode, accent_button_enabled, apply_theme, secondary_button,
+    secondary_button_enabled, toggle_button,
+};
 
 const PUSH_COMMITS_PER_PAGE: usize = 10;
 
@@ -858,17 +861,7 @@ impl RepoPilotApp {
                         (Screen::Settings, s::NAV_SETTINGS.to_owned()),
                     ] {
                         let active = self.screen == screen;
-                        let btn = egui::Button::new(
-                            RichText::new(label)
-                                .color(if active { t.accent_fg } else { t.ink })
-                                .strong(),
-                        )
-                        .fill(if active { t.accent } else { t.surface })
-                        .stroke(Stroke::new(
-                            1.0,
-                            if active { t.accent } else { t.control_border },
-                        ));
-                        if ui.add(btn).clicked() {
+                        if toggle_button(ui, t, label, active, true).clicked() {
                             self.screen = screen;
                         }
                     }
@@ -912,7 +905,7 @@ impl RepoPilotApp {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(err).color(t.error_on_tint));
-                        if ui.button(s::BTN_DISMISS).clicked() {
+                        if secondary_button(ui, t, s::BTN_DISMISS).clicked() {
                             self.last_error = None;
                         }
                     });
@@ -938,7 +931,7 @@ impl RepoPilotApp {
                                     .color(t.muted),
                             );
                         }
-                        if ui.button(s::BTN_DISMISS_ALERTS).clicked() {
+                        if secondary_button(ui, t, s::BTN_DISMISS_ALERTS).clicked() {
                             self.send(AppCommand::DismissAlerts);
                         }
                     });
@@ -976,46 +969,40 @@ impl RepoPilotApp {
                 }),
             ];
             for (label, active, toggle_fn) in toggles {
-                let btn = egui::Button::new(RichText::new(label).color(if active {
-                    t.accent_fg
-                } else {
-                    t.ink
-                }))
-                .fill(if active { t.accent } else { t.surface })
-                .stroke(Stroke::new(
-                    1.0,
-                    if active { t.accent } else { t.control_border },
-                ));
-                if ui.add(btn).clicked() {
+                if toggle_button(ui, t, label, active, false).clicked() {
                     toggle_fn(&mut self.prefs);
                     prefs_dirty = true;
                 }
             }
-            if self.prefs.filters.has_active_filter() && ui.button(s::BTN_CLEAR_FILTERS).clicked() {
+            if self.prefs.filters.has_active_filter()
+                && secondary_button(ui, t, s::BTN_CLEAR_FILTERS).clicked()
+            {
                 self.prefs.filters.clear();
                 prefs_dirty = true;
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.is_scanning {
-                    if ui.button(s::BTN_CANCEL_SCAN).clicked() {
+                    if secondary_button(ui, t, s::BTN_CANCEL_SCAN).clicked() {
                         self.send(AppCommand::CancelScan);
                     }
-                } else if ui
-                    .add_enabled(
-                        !self.prefs.roots.is_empty(),
-                        egui::Button::new(s::BTN_REFRESH),
-                    )
-                    .clicked()
+                } else if secondary_button_enabled(
+                    ui,
+                    t,
+                    s::BTN_REFRESH,
+                    !self.prefs.roots.is_empty(),
+                )
+                .clicked()
                 {
                     self.send(AppCommand::RefreshAll);
                 }
-                if ui
-                    .add_enabled(
-                        !self.connections.is_empty() && !self.offline,
-                        egui::Button::new(s::BTN_REFRESH_GITHUB),
-                    )
-                    .clicked()
+                if secondary_button_enabled(
+                    ui,
+                    t,
+                    s::BTN_REFRESH_GITHUB,
+                    !self.connections.is_empty() && !self.offline,
+                )
+                .clicked()
                 {
                     self.send(AppCommand::RefreshGitHubAll);
                 }
@@ -1043,38 +1030,13 @@ impl RepoPilotApp {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 let all_active = self.active_group_filter.is_none();
-                let all_btn =
-                    egui::Button::new(RichText::new(s::BTN_ALL_GROUPS).color(if all_active {
-                        t.accent_fg
-                    } else {
-                        t.ink
-                    }))
-                    .fill(if all_active { t.accent } else { t.surface })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if all_active {
-                            t.accent
-                        } else {
-                            t.control_border
-                        },
-                    ));
-                if ui.add(all_btn).clicked() {
+                if toggle_button(ui, t, s::BTN_ALL_GROUPS, all_active, false).clicked() {
                     self.active_group_filter = None;
                 }
                 for group in &self.saved_groups {
                     let active =
                         self.active_group_filter.as_deref() == Some(group.group_id.as_str());
-                    let btn = egui::Button::new(RichText::new(&group.name).color(if active {
-                        t.accent_fg
-                    } else {
-                        t.ink
-                    }))
-                    .fill(if active { t.accent } else { t.surface })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if active { t.accent } else { t.control_border },
-                    ));
-                    if ui.add(btn).clicked() {
+                    if toggle_button(ui, t, &group.name, active, false).clicked() {
                         self.active_group_filter = Some(group.group_id.clone());
                     }
                 }
@@ -1118,23 +1080,25 @@ impl RepoPilotApp {
             hidden_selection_count(&self.selected_bulk_ids, &visible_checkout_ids);
         if !self.checkouts.is_empty() || !self.selected_bulk_ids.is_empty() {
             ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        !visible_checkout_ids.is_empty(),
-                        egui::Button::new(s::BTN_SELECT_VISIBLE),
-                    )
-                    .clicked()
+                if secondary_button_enabled(
+                    ui,
+                    t,
+                    s::BTN_SELECT_VISIBLE,
+                    !visible_checkout_ids.is_empty(),
+                )
+                .clicked()
                 {
                     for id in &visible_checkout_ids {
                         self.selected_bulk_ids.insert(id.clone());
                     }
                 }
-                if ui
-                    .add_enabled(
-                        !self.selected_bulk_ids.is_empty(),
-                        egui::Button::new(s::BTN_CLEAR_SELECTION),
-                    )
-                    .clicked()
+                if secondary_button_enabled(
+                    ui,
+                    t,
+                    s::BTN_CLEAR_SELECTION,
+                    !self.selected_bulk_ids.is_empty(),
+                )
+                .clicked()
                 {
                     self.selected_bulk_ids.clear();
                 }
@@ -1151,21 +1115,14 @@ impl RepoPilotApp {
                     .small()
                     .color(sel_color),
                 );
-                let review_bulk = egui::Button::new(RichText::new(s::BTN_REVIEW_BULK_PUSH).color(
-                    if self.selected_bulk_ids.is_empty() {
-                        t.disabled_fg
-                    } else {
-                        t.accent_fg
-                    },
-                ))
-                .fill(if self.selected_bulk_ids.is_empty() {
-                    t.disabled_bg
-                } else {
-                    t.accent
-                });
-                if ui
-                    .add_enabled(!self.selected_bulk_ids.is_empty(), review_bulk)
-                    .clicked()
+                if accent_button_enabled(
+                    ui,
+                    t,
+                    s::BTN_REVIEW_BULK_PUSH,
+                    false,
+                    !self.selected_bulk_ids.is_empty(),
+                )
+                .clicked()
                 {
                     let mut ids: Vec<String> = self.selected_bulk_ids.iter().cloned().collect();
                     ids.sort();
@@ -1187,7 +1144,7 @@ impl RepoPilotApp {
                     ui.vertical_centered(|ui| {
                         ui.label(RichText::new(s::STATE_NO_MATCH_TITLE).strong().color(t.ink));
                         ui.label(RichText::new(s::STATE_NO_MATCH_BODY).color(t.muted));
-                        if ui.button(s::BTN_CLEAR_FILTERS).clicked() {
+                        if secondary_button(ui, t, s::BTN_CLEAR_FILTERS).clicked() {
                             self.prefs.filters.clear();
                             self.persist_prefs();
                         }
@@ -1227,11 +1184,7 @@ impl RepoPilotApp {
                                 s::SCAN_ROOT_LABEL,
                             )
                         });
-                        let scan_btn = egui::Button::new(
-                            RichText::new(s::BTN_ADD_AND_SCAN).color(t.accent_fg),
-                        )
-                        .fill(t.accent);
-                        if ui.add(scan_btn).clicked()
+                        if accent_button_enabled(ui, t, s::BTN_ADD_AND_SCAN, false, true).clicked()
                             || (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
                         {
                             self.add_root_and_scan();
@@ -1444,12 +1397,12 @@ impl RepoPilotApp {
                                             } else {
                                                 s::BTN_FAVORITE
                                             };
-                                            if ui.button(fav_lbl).clicked() {
+                                            if secondary_button(ui, t, fav_lbl).clicked() {
                                                 toggle_fav_checkout =
                                                     Some(row.checkout_id.0.clone());
                                             }
                                             if !row.is_missing
-                                                && ui.button(s::BTN_OPEN_FOLDER).clicked()
+                                                && secondary_button(ui, t, s::BTN_OPEN_FOLDER).clicked()
                                             {
                                                 open_folder_path =
                                                     Some(row.canonical_path.clone());
@@ -1550,15 +1503,16 @@ impl RepoPilotApp {
                                             } else {
                                                 s::BTN_FAVORITE
                                             };
-                                            if ui.button(fav_lbl).clicked() {
+                                            if secondary_button(ui, t, fav_lbl).clicked() {
                                                 toggle_fav_repo = Some((repo_id, !repo.is_favorite));
                                             }
-                                            if ui
-                                                .add_enabled(
-                                                    !self.offline,
-                                                    egui::Button::new(s::BTN_REFRESH_REPO),
-                                                )
-                                                .clicked()
+                                            if secondary_button_enabled(
+                                                ui,
+                                                t,
+                                                s::BTN_REFRESH_REPO,
+                                                !self.offline,
+                                            )
+                                            .clicked()
                                             {
                                                 refresh_repo_id = Some(repo_id);
                                             }
@@ -1639,7 +1593,7 @@ impl RepoPilotApp {
                         } else {
                             s::DOCK_EXPAND
                         };
-                        if ui.button(toggle).clicked() {
+                        if secondary_button(ui, t, toggle).clicked() {
                             self.dock_open = !self.dock_open;
                             self.persist_prefs();
                         }
@@ -1707,7 +1661,9 @@ impl RepoPilotApp {
                                 }
                             }
                         });
-                    if row.linked_repo_id.is_some() && ui.button(s::BTN_UNLINK_REPO).clicked() {
+                    if row.linked_repo_id.is_some()
+                        && secondary_button(ui, t, s::BTN_UNLINK_REPO).clicked()
+                    {
                         next_link = Some(None);
                     }
                 });
@@ -1726,15 +1682,12 @@ impl RepoPilotApp {
             }
             ui.horizontal_wrapped(|ui| {
                 if !row.is_missing {
-                    let review_btn =
-                        egui::Button::new(RichText::new(s::BTN_REVIEW_PUSH).color(t.accent_fg))
-                            .fill(t.accent);
-                    if ui.add(review_btn).clicked() {
+                    if accent_button_enabled(ui, t, s::BTN_REVIEW_PUSH, false, true).clicked() {
                         self.send(AppCommand::PreparePush {
                             checkout_id: row.checkout_id.0.clone(),
                         });
                     }
-                    if ui.button(s::BTN_OPEN_FOLDER).clicked() {
+                    if secondary_button(ui, t, s::BTN_OPEN_FOLDER).clicked() {
                         self.open_folder_in_explorer(&row.canonical_path);
                     }
                 }
@@ -1743,7 +1696,7 @@ impl RepoPilotApp {
                 } else {
                     s::BTN_FAVORITE
                 };
-                if ui.button(fav_btn).clicked() {
+                if secondary_button(ui, t, fav_btn).clicked() {
                     self.toggle_favorite(&row.checkout_id.0);
                 }
                 let hide_btn = if row.is_hidden {
@@ -1751,14 +1704,14 @@ impl RepoPilotApp {
                 } else {
                     s::BTN_HIDE
                 };
-                if ui.button(hide_btn).clicked() {
+                if secondary_button(ui, t, hide_btn).clicked() {
                     self.toggle_hidden(&row.checkout_id.0);
                 }
-                if row.is_missing && ui.button(s::BTN_RELOCATE).clicked() {
+                if row.is_missing && secondary_button(ui, t, s::BTN_RELOCATE).clicked() {
                     self.relocate_target_id = Some(row.checkout_id.0.clone());
                     self.relocate_input = row.canonical_path.clone();
                 }
-                if ui.button(s::BTN_FORGET).clicked() {
+                if secondary_button(ui, t, s::BTN_FORGET).clicked() {
                     self.forget_row(&row.checkout_id.0);
                 }
             });
@@ -1813,10 +1766,7 @@ impl RepoPilotApp {
                 ui.label(RichText::new(err).small().color(t.error));
             }
             ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(!self.offline, egui::Button::new(s::BTN_REFRESH_REPO))
-                    .clicked()
-                {
+                if secondary_button_enabled(ui, t, s::BTN_REFRESH_REPO, !self.offline).clicked() {
                     self.send(AppCommand::RefreshGitHubRepo { repo_id });
                 }
                 let fav_lbl = if repo.is_favorite {
@@ -1824,13 +1774,13 @@ impl RepoPilotApp {
                 } else {
                     s::BTN_FAVORITE
                 };
-                if ui.button(fav_lbl).clicked() {
+                if secondary_button(ui, t, fav_lbl).clicked() {
                     self.send(AppCommand::ToggleRepoFavorite {
                         repo_id,
                         favorite: !repo.is_favorite,
                     });
                 }
-                if ui.button(s::BTN_STOP_MONITORING).clicked() {
+                if secondary_button(ui, t, s::BTN_STOP_MONITORING).clicked() {
                     self.send(AppCommand::ToggleRepoMonitored {
                         repo_id,
                         monitored: false,
@@ -1922,51 +1872,26 @@ impl RepoPilotApp {
                 (ActivityKindFilter::Rewrites, s::ACTIVITY_FILTER_REWRITES),
             ] {
                 let active = self.activity_filter == filter;
-                let btn = egui::Button::new(RichText::new(label).color(if active {
-                    t.accent_fg
-                } else {
-                    t.ink
-                }))
-                .fill(if active { t.accent } else { t.surface })
-                .stroke(Stroke::new(
-                    1.0,
-                    if active { t.accent } else { t.control_border },
-                ));
-                if ui.add(btn).clicked() {
+                if toggle_button(ui, t, label, active, false).clicked() {
                     self.activity_filter = filter;
                 }
             }
 
-            let unread_btn = egui::Button::new(RichText::new(s::ACTIVITY_FILTER_UNREAD).color(
-                if self.activity_unread_only {
-                    t.accent_fg
-                } else {
-                    t.ink
-                },
-            ))
-            .fill(if self.activity_unread_only {
-                t.accent
-            } else {
-                t.surface
-            })
-            .stroke(Stroke::new(
-                1.0,
-                if self.activity_unread_only {
-                    t.accent
-                } else {
-                    t.control_border
-                },
-            ));
-            if ui.add(unread_btn).clicked() {
+            if toggle_button(
+                ui,
+                t,
+                s::ACTIVITY_FILTER_UNREAD,
+                self.activity_unread_only,
+                false,
+            )
+            .clicked()
+            {
                 self.activity_unread_only = !self.activity_unread_only;
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let has_unread = self.activity_events.iter().any(|e| !e.read);
-                if ui
-                    .add_enabled(has_unread, egui::Button::new(s::BTN_MARK_ALL_READ))
-                    .clicked()
-                {
+                if secondary_button_enabled(ui, t, s::BTN_MARK_ALL_READ, has_unread).clicked() {
                     self.send(AppCommand::MarkAllEventsRead);
                 }
                 let edit = egui::TextEdit::singleline(&mut self.activity_search)
@@ -2041,7 +1966,7 @@ impl RepoPilotApp {
                                 .color(t.muted),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if !ev.read && ui.button(s::BTN_MARK_READ).clicked() {
+                                if !ev.read && secondary_button(ui, t, s::BTN_MARK_READ).clicked() {
                                     mark_read_id = Some(ev.id.clone());
                                 }
                                 let read_lbl = if ev.read {
@@ -2080,7 +2005,7 @@ impl RepoPilotApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(err).color(t.error_on_tint));
-                            if ui.button(s::BTN_DISMISS).clicked() {
+                            if secondary_button(ui, t, s::BTN_DISMISS).clicked() {
                                 self.last_error = None;
                             }
                         });
@@ -2119,10 +2044,9 @@ impl RepoPilotApp {
                 resp.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::Role::TextInput, true, s::SETTINGS_TOKEN_LABEL)
                 });
-                let connect_btn =
-                    egui::Button::new(RichText::new(s::BTN_CONNECT_GITHUB).color(t.accent_fg))
-                        .fill(t.accent);
-                if ui.add_enabled(!self.offline, connect_btn).clicked() {
+                if accent_button_enabled(ui, t, s::BTN_CONNECT_GITHUB, false, !self.offline)
+                    .clicked()
+                {
                     self.connect_github_from_form();
                 }
             });
@@ -2184,7 +2108,7 @@ impl RepoPilotApp {
                                 {
                                     toggle_push = Some((conn.connection_id.clone(), next_push));
                                 }
-                                if ui.button(s::BTN_DISCONNECT).clicked() {
+                                if secondary_button(ui, t, s::BTN_DISCONNECT).clicked() {
                                     disconnect_id = Some(conn.connection_id.clone());
                                 }
                             });
@@ -2260,7 +2184,7 @@ impl RepoPilotApp {
                                 } else {
                                     s::BTN_MONITOR
                                 };
-                                if ui.button(btn_lbl).clicked() {
+                                if secondary_button(ui, t, btn_lbl).clicked() {
                                     toggle_monitor =
                                         Some((repo.identity.github_repo_id, !repo.monitored));
                                 }
@@ -2285,19 +2209,20 @@ impl RepoPilotApp {
                 resp.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::Role::TextInput, true, s::SCAN_ROOT_LABEL)
                 });
-                if ui.button(s::BTN_ADD_AND_SCAN).clicked() {
+                if secondary_button(ui, t, s::BTN_ADD_AND_SCAN).clicked() {
                     self.add_root_and_scan();
                 }
                 if self.is_scanning {
-                    if ui.button(s::BTN_CANCEL_SCAN).clicked() {
+                    if secondary_button(ui, t, s::BTN_CANCEL_SCAN).clicked() {
                         self.send(AppCommand::CancelScan);
                     }
-                } else if ui
-                    .add_enabled(
-                        !self.prefs.roots.is_empty(),
-                        egui::Button::new(s::BTN_SCAN_FOLDERS),
-                    )
-                    .clicked()
+                } else if secondary_button_enabled(
+                    ui,
+                    t,
+                    s::BTN_SCAN_FOLDERS,
+                    !self.prefs.roots.is_empty(),
+                )
+                .clicked()
                 {
                     self.send(AppCommand::ScanRoots {
                         roots: self.prefs.roots.clone(),
@@ -2313,7 +2238,7 @@ impl RepoPilotApp {
                 for (i, root) in self.prefs.roots.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(root).monospace().color(t.ink));
-                        if ui.button(s::BTN_REMOVE).clicked() {
+                        if secondary_button(ui, t, s::BTN_REMOVE).clicked() {
                             remove_idx = Some(i);
                         }
                     });
@@ -2333,7 +2258,7 @@ impl RepoPilotApp {
                 excl_resp.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::Role::TextInput, true, s::EXCLUSIONS_LABEL)
                 });
-                if ui.button(s::BTN_SAVE_EXCLUSIONS).clicked() {
+                if secondary_button(ui, t, s::BTN_SAVE_EXCLUSIONS).clicked() {
                     self.prefs.exclusions = self
                         .exclusions_input
                         .split(',')
@@ -2393,10 +2318,7 @@ impl RepoPilotApp {
                 });
                 let can_save =
                     !self.group_name_input.trim().is_empty() && !self.selected_bulk_ids.is_empty();
-                if ui
-                    .add_enabled(can_save, egui::Button::new(s::BTN_SAVE_GROUP))
-                    .clicked()
-                {
+                if secondary_button_enabled(ui, t, s::BTN_SAVE_GROUP, can_save).clicked() {
                     let mut checkout_ids: Vec<String> =
                         self.selected_bulk_ids.iter().cloned().collect();
                     checkout_ids.sort();
@@ -2441,7 +2363,7 @@ impl RepoPilotApp {
                             .small()
                             .color(t.muted),
                         );
-                        if ui.button(s::BTN_DELETE_GROUP).clicked() {
+                        if secondary_button(ui, t, s::BTN_DELETE_GROUP).clicked() {
                             delete_group_id = Some(group.group_id.clone());
                         }
                     });
@@ -2549,14 +2471,14 @@ impl RepoPilotApp {
             );
             ui.horizontal(|ui| {
                 if self.confirm_clear_data {
-                    if ui.button(s::BTN_CONFIRM_CLEAR).clicked() {
+                    if secondary_button(ui, t, s::BTN_CONFIRM_CLEAR).clicked() {
                         self.confirm_clear_data = false;
                         self.send(AppCommand::ClearLocalData);
                     }
-                    if ui.button(s::BTN_CANCEL).clicked() {
+                    if secondary_button(ui, t, s::BTN_CANCEL).clicked() {
                         self.confirm_clear_data = false;
                     }
-                } else if ui.button(s::BTN_CLEAR_LOCAL_DATA).clicked() {
+                } else if secondary_button(ui, t, s::BTN_CLEAR_LOCAL_DATA).clicked() {
                     self.confirm_clear_data = true;
                 }
             });
@@ -2587,7 +2509,7 @@ impl RepoPilotApp {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(err).color(t.error_on_tint));
-                        if ui.button(s::BTN_DISMISS).clicked() {
+                        if secondary_button(ui, t, s::BTN_DISMISS).clicked() {
                             self.last_error = None;
                         }
                     });
@@ -2708,13 +2630,13 @@ impl RepoPilotApp {
                             }
                             ui.horizontal_wrapped(|ui| {
                                 if matches!(batch.status, BulkBatchStatus::Running)
-                                    && ui.button(s::BTN_STOP_BATCH).clicked()
+                                    && secondary_button(ui, t, s::BTN_STOP_BATCH).clicked()
                                 {
                                     stop_batch_clicked = true;
                                 }
                                 if !matches!(batch.status, BulkBatchStatus::Running)
                                     && !failed_ids.is_empty()
-                                    && ui.button(s::BTN_REVIEW_FAILED_BATCH).clicked()
+                                    && secondary_button(ui, t, s::BTN_REVIEW_FAILED_BATCH).clicked()
                                 {
                                     review_failed_ids = Some(failed_ids.clone());
                                 }
@@ -2805,21 +2727,21 @@ impl RepoPilotApp {
                             }
                             ui.horizontal_wrapped(|ui| {
                                 if op.phase == OperationPhase::InFlightPersisted
-                                    && ui.button(s::BTN_CHECK_REMOTE).clicked()
+                                    && secondary_button(ui, t, s::BTN_CHECK_REMOTE).clicked()
                                 {
                                     reconcile_id = Some(op.operation_id.clone());
                                 }
                                 if matches!(
                                     op.outcome,
                                     Some(PushOutcome::ChangedSinceReview { .. })
-                                ) && ui.button(s::BTN_REVIEW_AGAIN).clicked()
+                                ) && secondary_button(ui, t, s::BTN_REVIEW_AGAIN).clicked()
                                 {
                                     review_checkout_id = Some(op.checkout_id.0.clone());
                                 }
                                 let web_url =
                                     op.sanitized_destination.trim_end_matches(".git").to_owned();
                                 if web_url.starts_with("https://github.com/")
-                                    && ui.button(s::BTN_VIEW_ON_GITHUB).clicked()
+                                    && secondary_button(ui, t, s::BTN_VIEW_ON_GITHUB).clicked()
                                 {
                                     open_url = Some(web_url);
                                 }
@@ -2848,10 +2770,10 @@ impl RepoPilotApp {
                     .interactive(false),
             );
             ui.horizontal(|ui| {
-                if ui.button(s::BTN_REFRESH_LOGS).clicked() {
+                if secondary_button(ui, t, s::BTN_REFRESH_LOGS).clicked() {
                     self.send(AppCommand::LoadDiagnostics);
                 }
-                if ui.button(s::BTN_COPY_DIAGNOSTIC).clicked() {
+                if secondary_button(ui, t, s::BTN_COPY_DIAGNOSTIC).clicked() {
                     ui.ctx().copy_text(diag_text);
                     self.status_note = "Sanitized diagnostic copied".to_owned();
                 }
@@ -3030,12 +2952,13 @@ impl RepoPilotApp {
                 }
                 if total_pages > 1 {
                     ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                self.push_commit_page > 0,
-                                egui::Button::new(s::BTN_PREV_PAGE),
-                            )
-                            .clicked()
+                        if secondary_button_enabled(
+                            ui,
+                            t,
+                            s::BTN_PREV_PAGE,
+                            self.push_commit_page > 0,
+                        )
+                        .clicked()
                         {
                             self.push_commit_page = self.push_commit_page.saturating_sub(1);
                         }
@@ -3047,12 +2970,13 @@ impl RepoPilotApp {
                             .small()
                             .color(t.muted),
                         );
-                        if ui
-                            .add_enabled(
-                                self.push_commit_page + 1 < total_pages,
-                                egui::Button::new(s::BTN_NEXT_PAGE),
-                            )
-                            .clicked()
+                        if secondary_button_enabled(
+                            ui,
+                            t,
+                            s::BTN_NEXT_PAGE,
+                            self.push_commit_page + 1 < total_pages,
+                        )
+                        .clicked()
                         {
                             self.push_commit_page += 1;
                         }
@@ -3089,7 +3013,7 @@ impl RepoPilotApp {
                                     .small()
                                     .color(t.muted),
                                 );
-                                if ui.button(s::BTN_VIEW_DIFF).clicked() {
+                                if secondary_button(ui, t, s::BTN_VIEW_DIFF).clicked() {
                                     load_diff_path = Some(file.path.clone());
                                 }
                             });
@@ -3128,7 +3052,7 @@ impl RepoPilotApp {
 
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    let cancel_resp = ui.button(s::BTN_CANCEL);
+                    let cancel_resp = secondary_button(ui, t, s::BTN_CANCEL);
                     if self.push_preview_just_opened {
                         // Cancel receives default focus on open (PUSH-04).
                         cancel_resp.request_focus();
@@ -3137,11 +3061,8 @@ impl RepoPilotApp {
                     if cancel_resp.clicked() {
                         cancel_clicked = true;
                     }
-                    let confirm_btn = egui::Button::new(
-                        RichText::new(&confirm_label).color(t.accent_fg).strong(),
-                    )
-                    .fill(t.accent);
-                    if ui.add_enabled(!is_submitting, confirm_btn).clicked() {
+                    if accent_button_enabled(ui, t, &confirm_label, true, !is_submitting).clicked()
+                    {
                         confirm_clicked = true;
                     }
                 });
@@ -3189,16 +3110,16 @@ impl RepoPilotApp {
                 }
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button(s::BTN_OPEN_FOLDER).clicked() {
+                    if secondary_button(ui, t, s::BTN_OPEN_FOLDER).clicked() {
                         open_folder = true;
                     }
                     if let Some(url) = &dialog.github_url
                         && url.starts_with("https://github.com/")
-                        && ui.button(s::BTN_VIEW_ON_GITHUB).clicked()
+                        && secondary_button(ui, t, s::BTN_VIEW_ON_GITHUB).clicked()
                     {
                         open_url = Some(url.clone());
                     }
-                    if ui.button(s::BTN_DISMISS).clicked() {
+                    if secondary_button(ui, t, s::BTN_DISMISS).clicked() {
                         close = true;
                     }
                 });
@@ -3331,7 +3252,7 @@ impl RepoPilotApp {
 
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    let cancel_resp = ui.button(s::BTN_CANCEL);
+                    let cancel_resp = secondary_button(ui, t, s::BTN_CANCEL);
                     if self.bulk_preview_just_opened {
                         cancel_resp.request_focus();
                         self.bulk_preview_just_opened = false;
@@ -3339,17 +3260,7 @@ impl RepoPilotApp {
                     if cancel_resp.clicked() {
                         cancel_clicked = true;
                     }
-                    let confirm_btn = egui::Button::new(
-                        RichText::new(&confirm_label)
-                            .color(if can_confirm {
-                                t.accent_fg
-                            } else {
-                                t.disabled_fg
-                            })
-                            .strong(),
-                    )
-                    .fill(if can_confirm { t.accent } else { t.disabled_bg });
-                    if ui.add_enabled(can_confirm, confirm_btn).clicked() {
+                    if accent_button_enabled(ui, t, &confirm_label, true, can_confirm).clicked() {
                         confirm_clicked = true;
                     }
                 });
@@ -3393,11 +3304,11 @@ impl RepoPilotApp {
                 });
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button(s::BTN_CANCEL).clicked() {
+                    if secondary_button(ui, t, s::BTN_CANCEL).clicked() {
                         self.relocate_target_id = None;
                         self.relocate_input.clear();
                     }
-                    if ui.button(s::BTN_APPLY_RELOCATE).clicked() {
+                    if secondary_button(ui, t, s::BTN_APPLY_RELOCATE).clicked() {
                         self.send(AppCommand::RelocateCheckout {
                             old_id,
                             new_path: self.relocate_input.trim().to_owned(),
