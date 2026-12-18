@@ -1,9 +1,12 @@
 use std::fmt;
 
 use repopilot_domain::activity::ActivityEvent;
+use repopilot_domain::bulk::BulkBatchRecord;
 use repopilot_domain::checkout::{AppPreferences, ChangedFile, CheckoutRecord, ScanError};
+use repopilot_domain::groups::SavedGroup;
 use repopilot_domain::identity::RepoIdentity;
 use repopilot_domain::monitoring::{ConnectionRecord, GitHubRepoRecord, SourceSyncState};
+use repopilot_domain::notifications::{CoalescedAlert, NotificationPreferences};
 use repopilot_domain::push::{
     OperationRecord, PushBlocker, PushFileDiff, PushOutcome, PushReviewPreview,
 };
@@ -62,6 +65,26 @@ pub enum AppCommand {
     ReconcileOperation {
         operation_id: String,
     },
+    PrepareBulkPush {
+        checkout_ids: Vec<String>,
+    },
+    ConfirmBulkPush {
+        batch_id: String,
+    },
+    CancelBulkPush {
+        batch_id: String,
+    },
+    StopBulkPush,
+    SaveGroup {
+        name: String,
+        checkout_ids: Vec<String>,
+        repo_ids: Vec<u64>,
+    },
+    DeleteGroup {
+        group_id: String,
+    },
+    SetNotificationPreferences(NotificationPreferences),
+    DismissAlerts,
     LoadDiagnostics,
     RefreshGitHubAll,
     RefreshGitHubRepo {
@@ -150,6 +173,28 @@ impl fmt::Debug for AppCommand {
                 .debug_struct("ReconcileOperation")
                 .field("operation_id", operation_id)
                 .finish(),
+            Self::PrepareBulkPush { checkout_ids } => f
+                .debug_struct("PrepareBulkPush")
+                .field("count", &checkout_ids.len())
+                .finish(),
+            Self::ConfirmBulkPush { batch_id } => f
+                .debug_struct("ConfirmBulkPush")
+                .field("batch_id", batch_id)
+                .finish(),
+            Self::CancelBulkPush { batch_id } => f
+                .debug_struct("CancelBulkPush")
+                .field("batch_id", batch_id)
+                .finish(),
+            Self::StopBulkPush => f.write_str("StopBulkPush"),
+            Self::SaveGroup { name, .. } => {
+                f.debug_struct("SaveGroup").field("name", name).finish()
+            }
+            Self::DeleteGroup { group_id } => f
+                .debug_struct("DeleteGroup")
+                .field("group_id", group_id)
+                .finish(),
+            Self::SetNotificationPreferences(_) => f.write_str("SetNotificationPreferences"),
+            Self::DismissAlerts => f.write_str("DismissAlerts"),
             Self::LoadDiagnostics => f.write_str("LoadDiagnostics"),
             Self::LoadCached => f.write_str("LoadCached"),
             Self::ScanRoots { roots, .. } => {
@@ -221,6 +266,9 @@ pub enum AppEvent {
         activity_events: Vec<ActivityEvent>,
         sync_states: Vec<SourceSyncState>,
         operations: Vec<OperationRecord>,
+        saved_groups: Vec<SavedGroup>,
+        bulk_batches: Vec<BulkBatchRecord>,
+        alerts: Vec<CoalescedAlert>,
         offline: bool,
         background_paused: bool,
     },
@@ -277,6 +325,21 @@ pub enum AppEvent {
     },
     OperationsUpdated {
         operations: Vec<OperationRecord>,
+    },
+    BulkPreviewReady {
+        batch: BulkBatchRecord,
+    },
+    BulkBatchUpdated {
+        batch: BulkBatchRecord,
+    },
+    BulkBatchesUpdated {
+        batches: Vec<BulkBatchRecord>,
+    },
+    GroupsUpdated {
+        groups: Vec<SavedGroup>,
+    },
+    AlertsUpdated {
+        alerts: Vec<CoalescedAlert>,
     },
     DiagnosticsLoaded {
         lines: Vec<String>,

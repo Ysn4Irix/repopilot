@@ -199,6 +199,8 @@ pub struct AppPreferences {
     pub offline_mode: bool,
     #[serde(default)]
     pub background_paused: bool,
+    #[serde(default)]
+    pub notifications: crate::notifications::NotificationPreferences,
 }
 
 impl Default for AppPreferences {
@@ -224,6 +226,7 @@ impl Default for AppPreferences {
             hidden_ids: Vec::new(),
             offline_mode: false,
             background_paused: false,
+            notifications: crate::notifications::NotificationPreferences::default(),
         }
     }
 }

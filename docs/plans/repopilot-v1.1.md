@@ -1,9 +1,9 @@
 # RepoPilot v1.1 Implementation Plan
 
-- **Status:** Planned (no v1.1 code written yet)
-- **Baseline:** v0.1.0 RC on `main` (`73082d0`, remote `origin` set to `https://github.com/Ysn4Irix/repopilot.git`, not pushed)
+- **Status:** Implemented locally on `feat/v1.1-bulk-and-groups` (native Windows tray/toast crate deferred pending vetting; in-app coalesced alerts implemented)
+- **Baseline:** v0.1.0 RC on `main` (`3774a14`, remote `origin` set to `https://github.com/Ysn4Irix/repopilot.git`, not pushed)
 - **Source PRD:** [RepoPilot-PRD.md](../RepoPilot-PRD.md) (section 8, `BULK-01` to `BULK-05`)
-- **Prerequisite Gate:** Complete remaining v0.1.0 external/manual GA checks in [ga-verification-checklist.md](../ga-verification-checklist.md) and tag `v0.1.0` before starting v1.1 implementation.
+- **Prerequisite Gate:** Complete remaining v0.1.0 external/manual GA checks in [ga-verification-checklist.md](../ga-verification-checklist.md) before tagging `v0.1.0` / `v1.1.0`.
 
 ## 1. Scope & Non-Goals
 
@@ -61,3 +61,12 @@ No crate dependency rule changes: `repopilot-ui` continues to have zero dependen
 - **Unit & integration tests:** Add `t15_bulk_five_repo_acceptance_example` mirroring PRD section 8 verbatim (2 verified, 1 rejected, 2 skipped, exactly 3 write attempts), `t16_bulk_duplicate_destination_and_stop_pause`, `t17_schema_v1_to_v2_migration_backup`, and `t18_notification_coalescing_and_privacy`.
 - **No unapproved remote operations:** Keep all publishing tests against local bare repositories and disposable sandboxes; never run bulk push tests against working maintainer repositories.
 - **Release gate:** Run full v0.1.0 regression (`T01` to `T14`) alongside `T15` to `T18`, confirm idle RAM stays `< 250 MB` and idle CPU `< 2%` with tray mode disabled, and update `CHANGELOG.md` + `README.md` + `docs/architecture.md` before tagging `v1.1.0`.
+
+## 6. Implementation & Verification Status (feat/v1.1-bulk-and-groups)
+
+- `V11-01` **Done:** Added `repopilot-domain::{bulk, groups, notifications}` with `mark_duplicate_destinations`, `hidden_selection_count`, `SavedGroup`, `NotificationPreferences` (defaults `enabled: false`, `hide_private_subjects: true`), and `coalesce_alerts`.
+- `V11-02` **Done:** Bumped `redb` `CURRENT_SCHEMA_VERSION` from `1` to `2` with `saved_groups` and `bulk_batches` tables. Caught and fixed a real Windows file-lock bug (`os error 33`) in `RedbStore::open`: schema version is now peeked and the handle released before copying `.v1.redb.bak` (`t17_schema_v1_to_v2_migration_creates_backup_and_preserves_data`).
+- `V11-03` & `V11-04` **Done:** Added `repopilot-app::bulk::BulkPushCoordinator` executing sequentially via `PushCoordinator`, pausing on `OutcomeUnknown` or auth failures (`401`/`authentication`/`unauthorized`), and wired worker commands/events (reusing `build_push_preview` and preserving `prefs.notifications` across `SavePreferences`).
+- `V11-05` & `V11-06` **Done:** Added Dashboard `Sel` column, explicit `Select visible` / `Clear selection` / hidden-selection indicator / `Review bulk push`, saved group filter strip, **Bulk Push Review modal** (Cancel default focus, `Escape` cancels), **Operations** bulk batch progress/summary (`Stop remaining`, `Review failed selection`), and **Settings** saved groups CRUD.
+- `V11-07` **Scoped (in-app):** Implemented opt-in coalesced **in-app alerts** with private commit detail redaction on by default and zero dead controls. Native Windows tray/toast bindings remain deferred until a crate is vetted for license, maintenance, size, and `x86_64-pc-windows-gnu` compatibility (`AGENTS.md` section 10).
+- `V11-08` **Partial (local checks pass):** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --locked` (`62/62` active tests passed; `1` live TLS test and `1` release benchmark ignored), `cargo tree -p repopilot-ui --depth 2` (zero adapter deps), `cargo build --release --locked`, `bench_t14` (`NFR-01` `p50=69.55 ms` / `p95=87.46 ms`, `NFR-02` `p50=0.009 ms` / `p95=0.079 ms`, `NFR-05` `771.35 ms`, `NFR-07` `True`), and live UIA click-through probe (`probe_v11.ps1`, `RAM_T0_MB=79.78`, `CLOSED_CLEAN=True`). `cargo deny check` and external/manual GA checks in [ga-verification-checklist.md](../ga-verification-checklist.md) remain open.

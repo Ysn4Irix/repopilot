@@ -2,6 +2,16 @@
 
 All notable changes to RepoPilot are documented in this file. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v1.1 features on `feat/v1.1-bulk-and-groups`
+
+### Added
+- **Selective sequential bulk pushes (`BULK-01` to `BULK-04`):** Explicit Dashboard `Sel` checkboxes, `Select visible` / `Clear selection` controls, hidden-selection disclosure when filters hide selected checkouts, duplicate-destination blocking across normalized `(url, ref)` pairs, **Bulk Push Review modal** (Cancel default focus, `Escape` cancels, confirm disabled when zero eligible), `BulkPushCoordinator` sequential execution via `PushCoordinator` with pause on `OutcomeUnknown` or auth failure, and **Operations** batch progress/summary cards with `Stop remaining` and `Review failed selection`.
+- **Saved groups and opt-in coalesced in-app alerts (`BULK-05`):** Persisted `saved_groups` and `bulk_batches` tables in `redb` schema v2, Dashboard group filter buttons, Settings saved-group editor, and opt-in coalesced in-app activity alerts (`enabled: false`, `hide_private_subjects: true` by default) hooked into both commit and tag observation diffs. Native Windows tray/toast bindings remain deferred pending crate vetting.
+
+### Fixed
+- Released the `redb` database handle in `RedbStore::open` before copying `.v{n}.redb.bak` backups so Windows mandatory file locks (OS error 33) do not break schema v1 -> v2 upgrades.
+- Preserved `prefs.notifications` in worker `SavePreferences` handling so UI preference saves cannot clobber concurrent notification toggle updates.
+
 ## [0.1.0] - Unreleased (Release Candidate on `feature/m4-release-candidate`)
 
 ### Added

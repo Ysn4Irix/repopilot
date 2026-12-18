@@ -5,6 +5,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use repopilot_app::bulk::BulkPushCoordinator;
 use repopilot_app::commands::{AppCommand, AppEvent};
 use repopilot_app::inventory::{apply_user_flags, merge_scan_results, relocate_checkout};
 use repopilot_app::monitoring::{
@@ -17,14 +18,17 @@ use repopilot_app::ports::{
 use repopilot_app::publishing::PushCoordinator;
 use repopilot_app::scheduler::GenerationGate;
 use repopilot_domain::activity::{ActivityEvent, ActivityKind, diff_tag_snapshots};
+use repopilot_domain::bulk::{BulkBatchRecord, BulkBatchStatus, BulkItemStatus, BulkPushItem};
 use repopilot_domain::checkout::{AppPreferences, CheckoutRecord, canonical_checkout_key};
 use repopilot_domain::freshness::background_request_allowance;
+use repopilot_domain::groups::{SavedGroup, normalize_group_name};
 use repopilot_domain::identity::{RemoteTransport, RepoIdentity, normalize_github_remote};
 use repopilot_domain::monitoring::{
     BranchSnapshot, CommitSummary, ConnectionRecord, FailureCategory, GitHubRepoRecord,
     SourceSyncState, compute_backoff_seconds, diff_branch_commits, find_remote_match,
     is_source_overdue,
 };
+use repopilot_domain::notifications::{CoalescedAlert, PendingAlert, coalesce_alerts};
 use repopilot_domain::push::{
     OperationPhase, OperationRecord, PushBlocker, PushEligibilityInput, PushOutcome, PushPlan,
     PushReviewPreview, check_push_eligibility,
@@ -152,9 +156,16 @@ struct WorkerContext {
     enable_comparison_fetch: bool,
     active_checkout_id: Option<String>,
     push_coordinator: PushCoordinator,
+    bulk_coordinator: BulkPushCoordinator,
     operations: Vec<OperationRecord>,
+    bulk_batches: Vec<BulkBatchRecord>,
+    saved_groups: Vec<SavedGroup>,
+    seen_alert_ids: HashSet<String>,
+    active_alerts: Vec<CoalescedAlert>,
+    bulk_stop_flag: Arc<AtomicBool>,
     active_push_repos: HashSet<String>,
     preview_counter: u64,
+    batch_counter: u64,
     #[cfg(test)]
     test_push_transport: Option<Arc<dyn PushTransportPort>>,
 }
@@ -184,6 +195,8 @@ impl WorkerContext {
             .map(|s| (s.source_key.clone(), s))
             .collect();
         let operations = store.load_operations().unwrap_or_default();
+        let bulk_batches = store.load_bulk_batches().unwrap_or_default();
+        let saved_groups = store.load_saved_groups().unwrap_or_default();
         prefs.schema_version = repopilot_domain::checkout::PREFS_SCHEMA_VERSION;
 
         Self {
@@ -212,9 +225,16 @@ impl WorkerContext {
             enable_comparison_fetch: true,
             active_checkout_id: None,
             push_coordinator: PushCoordinator::new(),
+            bulk_coordinator: BulkPushCoordinator::new(),
             operations,
+            bulk_batches,
+            saved_groups,
+            seen_alert_ids: HashSet::new(),
+            active_alerts: Vec::new(),
+            bulk_stop_flag: Arc::new(AtomicBool::new(false)),
             active_push_repos: HashSet::new(),
             preview_counter: 0,
+            batch_counter: 0,
             #[cfg(test)]
             test_push_transport: None,
         }
@@ -302,6 +322,9 @@ impl WorkerContext {
                     activity_events: self.activity_events.clone(),
                     sync_states: self.sorted_sync_states(),
                     operations: self.operations.clone(),
+                    saved_groups: self.saved_groups.clone(),
+                    bulk_batches: self.bulk_batches.clone(),
+                    alerts: self.active_alerts.clone(),
                     offline: self.prefs.offline_mode,
                     background_paused: self.prefs.background_paused,
                 });
@@ -309,9 +332,11 @@ impl WorkerContext {
             AppCommand::SavePreferences(next_prefs) => {
                 let offline = self.prefs.offline_mode;
                 let paused = self.prefs.background_paused;
+                let notifications = self.prefs.notifications.clone();
                 self.prefs = next_prefs;
                 self.prefs.offline_mode = offline;
                 self.prefs.background_paused = paused;
+                self.prefs.notifications = notifications;
                 apply_user_flags(&mut self.checkouts, &self.prefs);
                 if let Err(err) = self.store.save_preferences(&self.prefs) {
                     self.report_error(format!("Failed to save preferences: {err}"));
@@ -438,6 +463,40 @@ impl WorkerContext {
             }
             AppCommand::ReconcileOperation { operation_id } => {
                 self.reconcile_operation(&operation_id);
+            }
+            AppCommand::PrepareBulkPush { checkout_ids } => {
+                self.prepare_bulk_push(&checkout_ids);
+            }
+            AppCommand::ConfirmBulkPush { batch_id } => {
+                self.confirm_bulk_push(&batch_id);
+            }
+            AppCommand::CancelBulkPush { batch_id } => {
+                self.cancel_bulk_push(&batch_id);
+            }
+            AppCommand::StopBulkPush => {
+                self.bulk_stop_flag.store(true, Ordering::Relaxed);
+            }
+            AppCommand::SaveGroup {
+                name,
+                checkout_ids,
+                repo_ids,
+            } => {
+                self.save_group(name, checkout_ids, repo_ids);
+            }
+            AppCommand::DeleteGroup { group_id } => {
+                self.saved_groups.retain(|g| g.group_id != group_id);
+                let _ = self.store.save_saved_groups(&self.saved_groups);
+                self.emit_event(AppEvent::GroupsUpdated {
+                    groups: self.saved_groups.clone(),
+                });
+            }
+            AppCommand::SetNotificationPreferences(notif_prefs) => {
+                self.prefs.notifications = notif_prefs;
+                let _ = self.store.save_preferences(&self.prefs);
+            }
+            AppCommand::DismissAlerts => {
+                self.active_alerts.clear();
+                self.emit_event(AppEvent::AlertsUpdated { alerts: Vec::new() });
             }
             AppCommand::LoadDiagnostics => {
                 let lines = self.logger.read_recent_sanitized(&self.sanitizer, 100);
@@ -699,6 +758,11 @@ impl WorkerContext {
         self.tag_peel_cache.clear();
         self.backoff_attempts.clear();
         self.push_coordinator = PushCoordinator::new();
+        self.bulk_coordinator = BulkPushCoordinator::new();
+        self.bulk_batches.clear();
+        self.saved_groups.clear();
+        self.active_alerts.clear();
+        self.seen_alert_ids.clear();
         self.rate_remaining = None;
         self.rate_limit = None;
         sync_watcher(watcher, &self.checkouts);
@@ -710,14 +774,297 @@ impl WorkerContext {
     }
 
     fn prepare_push(&mut self, checkout_id: &str) {
+        match self.build_push_preview(checkout_id) {
+            Ok(preview) => {
+                self.push_coordinator.register_preview(preview.plan.clone());
+                self.emit_event(AppEvent::PushPreviewReady { preview });
+            }
+            Err(PushPrepError::NotFound(msg)) => self.report_error(msg),
+            Err(PushPrepError::Blocked {
+                checkout_id,
+                blockers,
+                reasons,
+                github_url,
+                folder_path,
+            }) => {
+                self.emit_event(AppEvent::PushBlocked {
+                    checkout_id,
+                    blockers,
+                    reasons,
+                    github_url,
+                    folder_path,
+                });
+            }
+        }
+    }
+
+    fn prepare_bulk_push(&mut self, checkout_ids: &[String]) {
+        if checkout_ids.is_empty() {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let mut items = Vec::new();
+        for cid in checkout_ids {
+            if !seen.insert(cid.clone()) {
+                continue;
+            }
+            match self.build_push_preview(cid) {
+                Ok(preview) => items.push(BulkPushItem {
+                    checkout_id: preview.plan.checkout_id.0.clone(),
+                    repo_full_name: preview.repo_full_name,
+                    destination_url: preview.plan.destination_url.clone(),
+                    destination_ref: preview.plan.destination_ref.clone(),
+                    outgoing_commit_count: preview.plan.outgoing_commit_count,
+                    plan: Some(preview.plan),
+                    status: BulkItemStatus::Eligible,
+                }),
+                Err(PushPrepError::Blocked {
+                    checkout_id,
+                    reasons,
+                    ..
+                }) => {
+                    let repo_full_name = self
+                        .checkouts
+                        .iter()
+                        .find(|c| c.checkout_id.0 == checkout_id)
+                        .map_or_else(|| checkout_id.clone(), CheckoutRecord::display_repo);
+                    items.push(BulkPushItem {
+                        checkout_id,
+                        repo_full_name,
+                        destination_url: String::new(),
+                        destination_ref: String::new(),
+                        outgoing_commit_count: 0,
+                        plan: None,
+                        status: BulkItemStatus::Blocked { reasons },
+                    });
+                }
+                Err(PushPrepError::NotFound(msg)) => items.push(BulkPushItem {
+                    checkout_id: cid.clone(),
+                    repo_full_name: cid.clone(),
+                    destination_url: String::new(),
+                    destination_ref: String::new(),
+                    outgoing_commit_count: 0,
+                    plan: None,
+                    status: BulkItemStatus::Blocked { reasons: vec![msg] },
+                }),
+            }
+        }
+        self.batch_counter += 1;
+        let now = Utc::now();
+        let batch = BulkBatchRecord {
+            batch_id: format!("bulk-{}-{}", now.timestamp_millis(), self.batch_counter),
+            created_at: now,
+            updated_at: now,
+            status: BulkBatchStatus::Previewed,
+            items,
+        };
+        let registered = self.bulk_coordinator.register_batch(batch);
+        self.emit_event(AppEvent::BulkPreviewReady { batch: registered });
+    }
+
+    fn cancel_bulk_push(&mut self, batch_id: &str) {
+        if let Some(batch) = self.bulk_coordinator.cancel_batch(batch_id) {
+            self.upsert_bulk_batch(batch.clone());
+            self.emit_event(AppEvent::BulkBatchUpdated { batch });
+            self.emit_event(AppEvent::BulkBatchesUpdated {
+                batches: self.bulk_batches.clone(),
+            });
+        }
+    }
+
+    fn confirm_bulk_push(&mut self, batch_id: &str) {
+        let Some(preview) = self.bulk_coordinator.get_batch(batch_id).cloned() else {
+            return;
+        };
+        self.bulk_stop_flag.store(false, Ordering::Relaxed);
+
+        let mut git2_inputs: HashMap<
+            String,
+            (
+                PathBuf,
+                GitHubRepoRecord,
+                ConnectionRecord,
+                Zeroizing<String>,
+            ),
+        > = HashMap::new();
+        for item in &preview.items {
+            if let Some(plan) = &item.plan
+                && let Some(chk) = self
+                    .checkouts
+                    .iter()
+                    .find(|c| c.checkout_id == plan.checkout_id)
+                && let Some(repo) = self
+                    .github_repos
+                    .iter()
+                    .find(|r| r.identity.github_repo_id == plan.repo.github_repo_id)
+                && let Some(conn) = self
+                    .connections
+                    .iter()
+                    .find(|c| c.connection_id == plan.connection_id)
+                && let Ok(Some(token)) = self.broker.read(&conn.credential_handle)
+            {
+                self.sanitizer.register_secret(&token);
+                git2_inputs.insert(
+                    plan.preview_id.clone(),
+                    (
+                        PathBuf::from(&chk.canonical_path),
+                        repo.clone(),
+                        conn.clone(),
+                        token,
+                    ),
+                );
+            }
+        }
+
+        #[cfg(test)]
+        let test_override = self.test_push_transport.clone();
+        let github = self.github.clone();
+        let rt = self.rt.clone();
+        let sanitizer = self.sanitizer.clone();
+        let stop_flag = self.bulk_stop_flag.clone();
+        let evt_tx = self.evt_tx.clone();
+        let repaint = self.on_repaint.clone();
+
+        let completed = self.bulk_coordinator.execute_sequential(
+            batch_id,
+            &stop_flag,
+            |plan| {
+                #[cfg(test)]
+                if let Some(t) = &test_override {
+                    return Some(ArcTransportWrapper(t.clone()));
+                }
+                let (path, repo, conn, token) = git2_inputs.get(&plan.preview_id)?.clone();
+                Some(ArcTransportWrapper(Arc::new(Git2PushTransport {
+                    checkout_path: path,
+                    repo,
+                    conn,
+                    token,
+                    github: github.clone(),
+                    rt: rt.clone(),
+                    sanitizer: sanitizer.clone(),
+                })))
+            },
+            &self.store,
+            &SystemClock,
+            |progress| {
+                emit(
+                    &evt_tx,
+                    &repaint,
+                    AppEvent::BulkBatchUpdated {
+                        batch: progress.clone(),
+                    },
+                );
+            },
+        );
+
+        if let Some(batch) = completed {
+            let verified_ids: Vec<String> = batch
+                .items
+                .iter()
+                .filter(|i| matches!(i.status, BulkItemStatus::Verified { .. }))
+                .map(|i| i.checkout_id.clone())
+                .collect();
+            for cid in verified_ids {
+                if let Some(path) = self
+                    .checkouts
+                    .iter()
+                    .find(|c| c.checkout_id.0 == cid)
+                    .map(|c| c.canonical_path.clone())
+                {
+                    self.refresh_single(&cid, &path);
+                }
+            }
+            self.upsert_bulk_batch(batch.clone());
+            self.operations = self.store.load_operations().unwrap_or_default();
+            self.emit_event(AppEvent::OperationsUpdated {
+                operations: self.operations.clone(),
+            });
+            self.emit_event(AppEvent::BulkBatchesUpdated {
+                batches: self.bulk_batches.clone(),
+            });
+        }
+    }
+
+    fn upsert_bulk_batch(&mut self, batch: BulkBatchRecord) {
+        self.bulk_batches.retain(|b| b.batch_id != batch.batch_id);
+        self.bulk_batches.insert(0, batch);
+        let _ = self.store.save_bulk_batches(&self.bulk_batches);
+    }
+
+    fn save_group(&mut self, raw_name: String, checkout_ids: Vec<String>, repo_ids: Vec<u64>) {
+        let name = match normalize_group_name(&raw_name) {
+            Ok(n) => n,
+            Err(err) => {
+                self.report_error(err.to_owned());
+                return;
+            }
+        };
+        let group_id = format!("grp-{}", name.to_ascii_lowercase().replace(' ', "-"));
+        let group = SavedGroup {
+            group_id: group_id.clone(),
+            name,
+            checkout_ids,
+            repo_ids,
+            created_at: Utc::now(),
+        };
+        self.saved_groups.retain(|g| g.group_id != group_id);
+        self.saved_groups.push(group);
+        self.saved_groups.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        });
+        let _ = self.store.save_saved_groups(&self.saved_groups);
+        self.emit_event(AppEvent::GroupsUpdated {
+            groups: self.saved_groups.clone(),
+        });
+    }
+
+    fn push_alerts_for_events(&mut self, repo: &GitHubRepoRecord, events: &[ActivityEvent]) {
+        if !self.prefs.notifications.enabled || events.is_empty() {
+            return;
+        }
+        let pending: Vec<PendingAlert> = events
+            .iter()
+            .map(|e| PendingAlert {
+                event_id: e.id.clone(),
+                repo_full_name: repo.full_name.clone(),
+                is_private: repo.is_private,
+                kind: e.kind.clone(),
+                detail: format!("{} updated", e.ref_name),
+                observed_at: e.observed_at,
+            })
+            .collect();
+        let coalesced = coalesce_alerts(
+            &mut self.seen_alert_ids,
+            &pending,
+            &self.prefs.notifications,
+        );
+        if !coalesced.is_empty() {
+            self.active_alerts.extend(coalesced);
+            if self.active_alerts.len() > 20 {
+                let keep = self.active_alerts.len() - 20;
+                self.active_alerts.drain(0..keep);
+            }
+            self.emit_event(AppEvent::AlertsUpdated {
+                alerts: self.active_alerts.clone(),
+            });
+        }
+    }
+
+    fn build_push_preview(
+        &mut self,
+        checkout_id: &str,
+    ) -> Result<PushReviewPreview, PushPrepError> {
         let Some(checkout) = self
             .checkouts
             .iter()
             .find(|c| c.checkout_id.0 == checkout_id)
             .cloned()
         else {
-            self.report_error("Checkout not found for push review.".to_owned());
-            return;
+            return Err(PushPrepError::NotFound(
+                "Checkout not found for push review.".to_owned(),
+            ));
         };
         let github_url = checkout
             .remote_url
@@ -849,14 +1196,13 @@ impl WorkerContext {
         if let Err(blockers) = check_push_eligibility(&input) {
             let mut reasons: Vec<String> = blockers.iter().map(describe_push_blocker).collect();
             reasons.extend(blockers_extra);
-            self.emit_event(AppEvent::PushBlocked {
+            return Err(PushPrepError::Blocked {
                 checkout_id: checkout.checkout_id.0,
                 blockers,
                 reasons,
                 github_url,
                 folder_path: checkout.canonical_path,
             });
-            return;
         }
 
         let (
@@ -877,7 +1223,9 @@ impl WorkerContext {
             remote_tip_oid,
         )
         else {
-            return;
+            return Err(PushPrepError::NotFound(
+                "Missing checkout metadata for push preview.".to_owned(),
+            ));
         };
 
         let (outgoing_commits, changed_files) = match collect_push_preview_details(
@@ -887,19 +1235,19 @@ impl WorkerContext {
         ) {
             Ok(pair) => pair,
             Err(err) => {
-                self.report_error(format!("Unable to build push preview: {err}"));
-                return;
+                return Err(PushPrepError::NotFound(format!(
+                    "Unable to build push preview: {err}"
+                )));
             }
         };
         if outgoing_commits.is_empty() {
-            self.emit_event(AppEvent::PushBlocked {
+            return Err(PushPrepError::Blocked {
                 checkout_id: checkout.checkout_id.0,
                 blockers: vec![PushBlocker::NotEligibleSyncState],
                 reasons: vec!["No outgoing commits ahead of the remote branch.".to_owned()],
                 github_url,
                 folder_path: checkout.canonical_path,
             });
-            return;
         }
 
         self.preview_counter += 1;
@@ -931,16 +1279,14 @@ impl WorkerContext {
                 "Local branch '{head_branch}' pushes to remote branch '{branch}'."
             ));
         }
-        let preview = PushReviewPreview {
-            plan: plan.clone(),
+        Ok(PushReviewPreview {
+            plan,
             repo_full_name: repo.full_name,
             checkout_path: checkout.canonical_path,
             outgoing_commits,
             changed_files,
             preflight_notes,
-        };
-        self.push_coordinator.register_preview(plan);
-        self.emit_event(AppEvent::PushPreviewReady { preview });
+        })
     }
 
     fn load_push_file_diff(&self, preview_id: &str, file_path: &str) {
@@ -1576,6 +1922,7 @@ impl WorkerContext {
                                     &next_snap,
                                     &diff.events,
                                 );
+                                self.push_alerts_for_events(&repo, &diff.events);
                                 self.activity_events =
                                     deduplicate_events(&self.activity_events, diff.events);
                             }
@@ -1662,6 +2009,7 @@ impl WorkerContext {
                         &outcome.snapshot,
                         &diff.events,
                     );
+                    self.push_alerts_for_events(&repo, &diff.events);
                     self.activity_events = deduplicate_events(&self.activity_events, diff.events);
                 } else if let Some(err) = outcome.error {
                     let clean = self.sanitizer.sanitize(&err);
@@ -2037,6 +2385,37 @@ fn sync_watcher(watcher: &mut Option<LocalCheckoutWatcher>, checkouts: &[Checkou
             .map(|r| PathBuf::from(&r.canonical_path))
             .collect();
         w.sync_paths(&paths);
+    }
+}
+
+enum PushPrepError {
+    NotFound(String),
+    Blocked {
+        checkout_id: String,
+        blockers: Vec<PushBlocker>,
+        reasons: Vec<String>,
+        github_url: Option<String>,
+        folder_path: String,
+    },
+}
+
+struct ArcTransportWrapper(Arc<dyn PushTransportPort>);
+
+impl PushTransportPort for ArcTransportWrapper {
+    fn inspect_live_state(&self, plan: &PushPlan) -> Result<PushPrecheckSnapshot, PortError> {
+        self.0.inspect_live_state(plan)
+    }
+
+    fn execute_single_branch_push(&self, plan: &PushPlan) -> TransportPushResult {
+        self.0.execute_single_branch_push(plan)
+    }
+
+    fn read_remote_ref_oid(
+        &self,
+        destination_url: &str,
+        destination_ref: &str,
+    ) -> Result<Option<String>, PortError> {
+        self.0.read_remote_ref_oid(destination_url, destination_ref)
     }
 }
 

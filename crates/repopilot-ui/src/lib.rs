@@ -14,14 +14,19 @@ use egui_extras::{Column, TableBuilder};
 use repopilot_app::commands::{AppCommand, AppEvent};
 use repopilot_app::inventory::{apply_user_flags, forget_checkout};
 use repopilot_domain::activity::ActivityEvent;
+use repopilot_domain::bulk::{
+    BulkBatchRecord, BulkBatchStatus, BulkItemStatus, hidden_selection_count,
+};
 use repopilot_domain::checkout::{
     AppPreferences, ChangedFile, CheckoutRecord, ScanError, SortDir, SortKey, compare_checkouts,
     matches_filters,
 };
+use repopilot_domain::groups::{SavedGroup, group_matches_checkout};
 use repopilot_domain::identity::RepoIdentity;
 use repopilot_domain::monitoring::{
     ConnectionRecord, GitHubRepoRecord, SourceSyncState, find_remote_match,
 };
+use repopilot_domain::notifications::CoalescedAlert;
 use repopilot_domain::push::{
     OperationPhase, OperationRecord, PushFileDiff, PushOutcome, PushReviewPreview,
 };
@@ -56,6 +61,15 @@ pub struct RepoPilotApp {
     activity_events: Vec<ActivityEvent>,
     sync_states: Vec<SourceSyncState>,
     operations: Vec<OperationRecord>,
+    saved_groups: Vec<SavedGroup>,
+    bulk_batches: Vec<BulkBatchRecord>,
+    active_alerts: Vec<CoalescedAlert>,
+    selected_bulk_ids: HashSet<String>,
+    active_group_filter: Option<String>,
+    group_name_input: String,
+    active_bulk_preview: Option<BulkBatchRecord>,
+    bulk_preview_just_opened: bool,
+    bulk_submitting: bool,
     diagnostic_log_lines: Vec<String>,
     offline: bool,
     background_paused: bool,
@@ -128,6 +142,15 @@ impl RepoPilotApp {
             activity_events: Vec::new(),
             sync_states: Vec::new(),
             operations: Vec::new(),
+            saved_groups: Vec::new(),
+            bulk_batches: Vec::new(),
+            active_alerts: Vec::new(),
+            selected_bulk_ids: HashSet::new(),
+            active_group_filter: None,
+            group_name_input: String::new(),
+            active_bulk_preview: None,
+            bulk_preview_just_opened: false,
+            bulk_submitting: false,
             diagnostic_log_lines: Vec::new(),
             offline: false,
             background_paused: false,
@@ -194,6 +217,9 @@ impl RepoPilotApp {
                     activity_events,
                     sync_states,
                     operations,
+                    saved_groups,
+                    bulk_batches,
+                    alerts,
                     offline,
                     background_paused,
                 } => {
@@ -213,6 +239,9 @@ impl RepoPilotApp {
                     self.activity_events = activity_events;
                     self.sync_states = sync_states;
                     self.operations = operations;
+                    self.saved_groups = saved_groups;
+                    self.bulk_batches = bulk_batches;
+                    self.active_alerts = alerts;
                     self.offline = offline;
                     self.background_paused = background_paused;
                     self.ensure_selection();
@@ -281,6 +310,7 @@ impl RepoPilotApp {
                     self.checkouts
                         .retain(|r| r.checkout_id.0 != old_id && r.checkout_id.0 != new_id);
                     self.checkouts.push(new_checkout);
+                    self.selected_bulk_ids.remove(&old_id);
                     self.selection = Some(DashboardSelection::Checkout(new_id));
                     self.relocate_target_id = None;
                     self.relocate_input.clear();
@@ -385,6 +415,45 @@ impl RepoPilotApp {
                 AppEvent::OperationsUpdated { operations } => {
                     self.operations = operations;
                 }
+                AppEvent::BulkPreviewReady { batch } => {
+                    self.bulk_submitting = false;
+                    self.bulk_preview_just_opened = true;
+                    self.active_bulk_preview = Some(batch);
+                }
+                AppEvent::BulkBatchUpdated { batch } => {
+                    let is_active_modal = self
+                        .active_bulk_preview
+                        .as_ref()
+                        .is_some_and(|p| p.batch_id == batch.batch_id);
+                    if is_active_modal && !matches!(batch.status, BulkBatchStatus::Previewed) {
+                        self.active_bulk_preview = None;
+                        self.bulk_submitting = false;
+                        self.screen = Screen::Operations;
+                    }
+                    if let Some(slot) = self
+                        .bulk_batches
+                        .iter_mut()
+                        .find(|b| b.batch_id == batch.batch_id)
+                    {
+                        *slot = batch;
+                    } else {
+                        self.bulk_batches.insert(0, batch);
+                    }
+                }
+                AppEvent::BulkBatchesUpdated { batches } => {
+                    self.bulk_batches = batches;
+                }
+                AppEvent::GroupsUpdated { groups } => {
+                    self.saved_groups = groups;
+                    if let Some(active_id) = &self.active_group_filter
+                        && !self.saved_groups.iter().any(|g| &g.group_id == active_id)
+                    {
+                        self.active_group_filter = None;
+                    }
+                }
+                AppEvent::AlertsUpdated { alerts } => {
+                    self.active_alerts = alerts;
+                }
                 AppEvent::DiagnosticsLoaded { lines } => {
                     self.diagnostic_log_lines = lines;
                 }
@@ -398,6 +467,16 @@ impl RepoPilotApp {
                     self.github_repos.clear();
                     self.activity_events.clear();
                     self.sync_states.clear();
+                    self.operations.clear();
+                    self.saved_groups.clear();
+                    self.bulk_batches.clear();
+                    self.active_alerts.clear();
+                    self.selected_bulk_ids.clear();
+                    self.active_group_filter = None;
+                    self.group_name_input.clear();
+                    self.active_bulk_preview = None;
+                    self.bulk_preview_just_opened = false;
+                    self.bulk_submitting = false;
                     self.offline = false;
                     self.background_paused = false;
                     self.rate_remaining = None;
@@ -466,6 +545,15 @@ impl RepoPilotApp {
             self.push_in_flight_preview_id = None;
             self.send(AppCommand::CancelPush {
                 preview_id: preview.plan.preview_id,
+            });
+        }
+        if self.active_bulk_preview.is_some()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+            && let Some(batch) = self.active_bulk_preview.take()
+        {
+            self.bulk_submitting = false;
+            self.send(AppCommand::CancelBulkPush {
+                batch_id: batch.batch_id,
             });
         }
         if self.push_blocked_dialog.is_some()
@@ -572,6 +660,7 @@ impl RepoPilotApp {
 
     fn forget_row(&mut self, id: &str) {
         forget_checkout(&mut self.checkouts, &mut self.prefs, id);
+        self.selected_bulk_ids.remove(id);
         if matches!(&self.selection, Some(DashboardSelection::Checkout(sel)) if sel == id) {
             self.selection = None;
             self.ensure_selection();
@@ -624,11 +713,24 @@ impl RepoPilotApp {
     }
 
     fn visible_rows(&self) -> Vec<DashboardRow> {
+        let active_group = self
+            .active_group_filter
+            .as_deref()
+            .and_then(|gid| self.saved_groups.iter().find(|g| g.group_id == gid));
         let mut checkout_indices: Vec<usize> = self
             .checkouts
             .iter()
             .enumerate()
             .filter(|(_, r)| matches_filters(r, &self.prefs.filters))
+            .filter(|(_, r)| {
+                let Some(group) = active_group else {
+                    return true;
+                };
+                let linked_rid = self
+                    .matched_github_repo_for(r)
+                    .map(|m| m.identity.github_repo_id);
+                group_matches_checkout(group, &r.checkout_id.0, linked_rid)
+            })
             .map(|(i, _)| i)
             .collect();
         let key = self.prefs.sort_key;
@@ -652,6 +754,11 @@ impl RepoPilotApp {
             .enumerate()
             .filter(|(_, r)| r.monitored && !linked_repo_ids.contains(&r.identity.github_repo_id))
             .filter(|(_, r)| {
+                if let Some(group) = active_group
+                    && !group.repo_ids.contains(&r.identity.github_repo_id)
+                {
+                    return false;
+                }
                 if self.prefs.filters.only_ahead
                     || self.prefs.filters.only_diverged
                     || self.prefs.filters.only_modified
@@ -813,6 +920,32 @@ impl RepoPilotApp {
             ui.add_space(6.0);
         }
 
+        if !self.active_alerts.is_empty() {
+            Frame::new()
+                .fill(t.selected)
+                .stroke(Stroke::new(1.0, t.accent))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for alert in self.active_alerts.iter().take(2) {
+                            ui.label(RichText::new(&alert.title).strong().small().color(t.ink));
+                            ui.label(RichText::new(&alert.body).small().color(t.muted));
+                        }
+                        if self.active_alerts.len() > 2 {
+                            ui.label(
+                                RichText::new(format!("+{} more", self.active_alerts.len() - 2))
+                                    .small()
+                                    .color(t.muted),
+                            );
+                        }
+                        if ui.button(s::BTN_DISMISS_ALERTS).clicked() {
+                            self.send(AppCommand::DismissAlerts);
+                        }
+                    });
+                });
+            ui.add_space(6.0);
+        }
+
         // Combinable filter strip and search bar rendered first for exact UIA/Narrator order.
         let mut prefs_dirty = false;
         ui.horizontal_wrapped(|ui| {
@@ -906,6 +1039,48 @@ impl RepoPilotApp {
             self.persist_prefs();
         }
 
+        if !self.saved_groups.is_empty() {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let all_active = self.active_group_filter.is_none();
+                let all_btn =
+                    egui::Button::new(RichText::new(s::BTN_ALL_GROUPS).color(if all_active {
+                        t.accent_fg
+                    } else {
+                        t.ink
+                    }))
+                    .fill(if all_active { t.accent } else { t.surface })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if all_active {
+                            t.accent
+                        } else {
+                            t.control_border
+                        },
+                    ));
+                if ui.add(all_btn).clicked() {
+                    self.active_group_filter = None;
+                }
+                for group in &self.saved_groups {
+                    let active =
+                        self.active_group_filter.as_deref() == Some(group.group_id.as_str());
+                    let btn = egui::Button::new(RichText::new(&group.name).color(if active {
+                        t.accent_fg
+                    } else {
+                        t.ink
+                    }))
+                    .fill(if active { t.accent } else { t.surface })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if active { t.accent } else { t.control_border },
+                    ));
+                    if ui.add(btn).clicked() {
+                        self.active_group_filter = Some(group.group_id.clone());
+                    }
+                }
+            });
+        }
+
         ui.add_space(4.0);
         ui.label(RichText::new(s::SYNC_DISCLAIMER).small().color(t.muted));
         ui.add_space(6.0);
@@ -931,10 +1106,78 @@ impl RepoPilotApp {
             return;
         }
 
+        let visible = self.visible_rows();
+        let visible_checkout_ids: HashSet<String> = visible
+            .iter()
+            .filter_map(|row| match row {
+                DashboardRow::Checkout(idx) => Some(self.checkouts[*idx].checkout_id.0.clone()),
+                DashboardRow::RemoteRepo(_) => None,
+            })
+            .collect();
+        let hidden_selected =
+            hidden_selection_count(&self.selected_bulk_ids, &visible_checkout_ids);
+        if !self.checkouts.is_empty() || !self.selected_bulk_ids.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        !visible_checkout_ids.is_empty(),
+                        egui::Button::new(s::BTN_SELECT_VISIBLE),
+                    )
+                    .clicked()
+                {
+                    for id in &visible_checkout_ids {
+                        self.selected_bulk_ids.insert(id.clone());
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        !self.selected_bulk_ids.is_empty(),
+                        egui::Button::new(s::BTN_CLEAR_SELECTION),
+                    )
+                    .clicked()
+                {
+                    self.selected_bulk_ids.clear();
+                }
+                let sel_color = if hidden_selected > 0 {
+                    t.warning
+                } else {
+                    t.muted
+                };
+                ui.label(
+                    RichText::new(s::bulk_selection_label(
+                        self.selected_bulk_ids.len(),
+                        hidden_selected,
+                    ))
+                    .small()
+                    .color(sel_color),
+                );
+                let review_bulk = egui::Button::new(RichText::new(s::BTN_REVIEW_BULK_PUSH).color(
+                    if self.selected_bulk_ids.is_empty() {
+                        t.disabled_fg
+                    } else {
+                        t.accent_fg
+                    },
+                ))
+                .fill(if self.selected_bulk_ids.is_empty() {
+                    t.disabled_bg
+                } else {
+                    t.accent
+                });
+                if ui
+                    .add_enabled(!self.selected_bulk_ids.is_empty(), review_bulk)
+                    .clicked()
+                {
+                    let mut ids: Vec<String> = self.selected_bulk_ids.iter().cloned().collect();
+                    ids.sort();
+                    self.send(AppCommand::PrepareBulkPush { checkout_ids: ids });
+                }
+            });
+            ui.add_space(4.0);
+        }
+
         let dock_reserve = if self.dock_open { 190.0 } else { 42.0 };
         let table_height = (ui.available_height() - dock_reserve).max(160.0);
 
-        let visible = self.visible_rows();
         if visible.is_empty() {
             Frame::new()
                 .fill(t.surface)
@@ -1012,6 +1255,7 @@ impl RepoPilotApp {
         let mut toggle_fav_checkout: Option<String> = None;
         let mut toggle_fav_repo: Option<(u64, bool)> = None;
         let mut refresh_repo_id: Option<u64> = None;
+        let mut toggle_bulk_id: Option<(String, bool)> = None;
 
         Frame::new()
             .fill(t.surface)
@@ -1021,16 +1265,18 @@ impl RepoPilotApp {
                     .striped(false)
                     .resizable(true)
                     .max_scroll_height(max_height)
-                    .column(Column::initial(180.0).at_least(120.0))
+                    .column(Column::initial(36.0).at_least(32.0))
+                    .column(Column::initial(170.0).at_least(115.0))
+                    .column(Column::initial(105.0).at_least(75.0))
+                    .column(Column::initial(115.0).at_least(80.0))
+                    .column(Column::initial(130.0).at_least(95.0))
+                    .column(Column::remainder().at_least(130.0))
                     .column(Column::initial(110.0).at_least(80.0))
-                    .column(Column::initial(120.0).at_least(85.0))
-                    .column(Column::initial(135.0).at_least(100.0))
-                    .column(Column::remainder().at_least(140.0))
-                    .column(Column::initial(115.0).at_least(85.0))
-                    .column(Column::initial(80.0).at_least(65.0))
-                    .column(Column::initial(145.0).at_least(115.0))
+                    .column(Column::initial(75.0).at_least(60.0))
+                    .column(Column::initial(140.0).at_least(110.0))
                     .header(28.0, |mut header| {
                         let headers = [
+                            (s::BULK_COL_SELECT, None),
                             (s::COL_REPOSITORY, Some(SortKey::Repository)),
                             (s::COL_BRANCH, None),
                             (s::COL_WORKING_TREE, Some(SortKey::WorkingTree)),
@@ -1090,6 +1336,24 @@ impl RepoPilotApp {
                                     );
                                     row_ui.set_selected(is_sel);
 
+                                    row_ui.col(|ui| {
+                                        let mut bulk_checked =
+                                            self.selected_bulk_ids.contains(&row.checkout_id.0);
+                                        let sel_a11y = format!("Select {display} for bulk push");
+                                        let cb_resp = ui.checkbox(&mut bulk_checked, "");
+                                        cb_resp.widget_info(|| {
+                                            egui::WidgetInfo::selected(
+                                                egui::Role::CheckBox,
+                                                true,
+                                                bulk_checked,
+                                                &sel_a11y,
+                                            )
+                                        });
+                                        if cb_resp.changed() {
+                                            toggle_bulk_id =
+                                                Some((row.checkout_id.0.clone(), bulk_checked));
+                                        }
+                                    });
                                     row_ui.col(|ui| {
                                         let label = if row.is_favorite {
                                             format!("* {display}")
@@ -1213,6 +1477,9 @@ impl RepoPilotApp {
                                     row_ui.set_selected(is_sel);
 
                                     row_ui.col(|ui| {
+                                        ui.label("");
+                                    });
+                                    row_ui.col(|ui| {
                                         let label = if repo.is_favorite {
                                             format!("* {}", repo.full_name)
                                         } else {
@@ -1305,6 +1572,13 @@ impl RepoPilotApp {
 
         if let Some(key) = clicked_sort {
             self.toggle_sort(key);
+        }
+        if let Some((cid, checked)) = toggle_bulk_id {
+            if checked {
+                self.selected_bulk_ids.insert(cid);
+            } else {
+                self.selected_bulk_ids.remove(&cid);
+            }
         }
         if let Some(sel) = select_next {
             match sel {
@@ -2098,6 +2372,149 @@ impl RepoPilotApp {
                 );
             }
 
+            // Saved groups
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new(s::SETTINGS_GROUPS_HEADING)
+                    .strong()
+                    .color(t.ink),
+            );
+            ui.horizontal_wrapped(|ui| {
+                let grp_edit = egui::TextEdit::singleline(&mut self.group_name_input)
+                    .hint_text(s::SETTINGS_GROUP_HINT)
+                    .desired_width(220.0);
+                let grp_resp = ui.add(grp_edit);
+                grp_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::TextInput,
+                        true,
+                        s::SETTINGS_GROUP_NAME_LABEL,
+                    )
+                });
+                let can_save =
+                    !self.group_name_input.trim().is_empty() && !self.selected_bulk_ids.is_empty();
+                if ui
+                    .add_enabled(can_save, egui::Button::new(s::BTN_SAVE_GROUP))
+                    .clicked()
+                {
+                    let mut checkout_ids: Vec<String> =
+                        self.selected_bulk_ids.iter().cloned().collect();
+                    checkout_ids.sort();
+                    let mut repo_ids: Vec<u64> = checkout_ids
+                        .iter()
+                        .filter_map(|cid| {
+                            self.checkouts
+                                .iter()
+                                .find(|c| &c.checkout_id.0 == cid)
+                                .and_then(|c| self.matched_github_repo_for(c))
+                                .map(|r| r.identity.github_repo_id)
+                        })
+                        .collect();
+                    repo_ids.sort_unstable();
+                    repo_ids.dedup();
+                    let name = std::mem::take(&mut self.group_name_input);
+                    self.send(AppCommand::SaveGroup {
+                        name,
+                        checkout_ids,
+                        repo_ids,
+                    });
+                }
+                ui.label(
+                    RichText::new(s::bulk_selection_label(self.selected_bulk_ids.len(), 0))
+                        .small()
+                        .color(t.muted),
+                );
+            });
+            if self.saved_groups.is_empty() {
+                ui.label(RichText::new(s::SETTINGS_NO_GROUPS).small().color(t.muted));
+            } else {
+                let mut delete_group_id: Option<String> = None;
+                for group in &self.saved_groups {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&group.name).strong().color(t.ink));
+                        ui.label(
+                            RichText::new(format!(
+                                "{} checkouts · {} repos",
+                                group.checkout_ids.len(),
+                                group.repo_ids.len()
+                            ))
+                            .small()
+                            .color(t.muted),
+                        );
+                        if ui.button(s::BTN_DELETE_GROUP).clicked() {
+                            delete_group_id = Some(group.group_id.clone());
+                        }
+                    });
+                }
+                if let Some(group_id) = delete_group_id {
+                    self.send(AppCommand::DeleteGroup { group_id });
+                }
+            }
+
+            // In-app alerts (opt-in; native tray/toast deferred pending crate vetting)
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new(s::SETTINGS_ALERTS_HEADING)
+                    .strong()
+                    .color(t.ink),
+            );
+            ui.label(
+                RichText::new(s::SETTINGS_ALERTS_NOTE)
+                    .small()
+                    .color(t.muted),
+            );
+            let mut notif_dirty = false;
+            if ui
+                .checkbox(
+                    &mut self.prefs.notifications.enabled,
+                    s::SETTINGS_ALERTS_ENABLE,
+                )
+                .changed()
+            {
+                notif_dirty = true;
+            }
+            if ui
+                .checkbox(
+                    &mut self.prefs.notifications.hide_private_subjects,
+                    s::SETTINGS_ALERTS_HIDE_PRIVATE,
+                )
+                .changed()
+            {
+                notif_dirty = true;
+            }
+            if ui
+                .checkbox(
+                    &mut self.prefs.notifications.notify_commits,
+                    s::SETTINGS_ALERTS_COMMITS,
+                )
+                .changed()
+            {
+                notif_dirty = true;
+            }
+            if ui
+                .checkbox(
+                    &mut self.prefs.notifications.notify_tags,
+                    s::SETTINGS_ALERTS_TAGS,
+                )
+                .changed()
+            {
+                notif_dirty = true;
+            }
+            if ui
+                .checkbox(
+                    &mut self.prefs.notifications.notify_rewrites,
+                    s::SETTINGS_ALERTS_REWRITES,
+                )
+                .changed()
+            {
+                notif_dirty = true;
+            }
+            if notif_dirty {
+                self.send(AppCommand::SetNotificationPreferences(
+                    self.prefs.notifications.clone(),
+                ));
+            }
+
             // Appearance
             ui.add_space(12.0);
             ui.label(RichText::new(s::SETTINGS_APPEARANCE).strong().color(t.ink));
@@ -2181,9 +2598,133 @@ impl RepoPilotApp {
         let mut reconcile_id: Option<String> = None;
         let mut review_checkout_id: Option<String> = None;
         let mut open_url: Option<String> = None;
+        let mut stop_batch_clicked = false;
+        let mut review_failed_ids: Option<Vec<String>> = None;
         let now = Utc::now();
 
         ScrollArea::vertical().show(ui, |ui| {
+            if !self.bulk_batches.is_empty() {
+                ui.label(RichText::new(s::BULK_BATCHES_HEADING).strong().color(t.ink));
+                ui.add_space(4.0);
+                for batch in &self.bulk_batches {
+                    let (st_label, st_color) = match &batch.status {
+                        BulkBatchStatus::Previewed => (s::BULK_BATCH_PREVIEWED, t.muted),
+                        BulkBatchStatus::Running => (s::BULK_BATCH_RUNNING, t.accent_text),
+                        BulkBatchStatus::Paused { .. } => (s::BULK_BATCH_PAUSED, t.warning),
+                        BulkBatchStatus::Stopped => (s::BULK_BATCH_STOPPED, t.warning),
+                        BulkBatchStatus::Completed => (s::BULK_BATCH_COMPLETED, t.ok),
+                    };
+                    let sum = batch.summary();
+                    let failed_ids: Vec<String> = batch
+                        .items
+                        .iter()
+                        .filter(|item| item.status.is_retryable_failure())
+                        .map(|item| item.checkout_id.clone())
+                        .collect();
+                    Frame::new()
+                        .fill(t.surface)
+                        .stroke(Stroke::new(1.0, t.divider))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(st_label).strong().color(st_color));
+                                ui.label(
+                                    RichText::new(&batch.batch_id)
+                                        .monospace()
+                                        .small()
+                                        .color(t.muted),
+                                );
+                                ui.label(
+                                    RichText::new(s::bulk_summary_label(
+                                        sum.verified,
+                                        sum.rejected,
+                                        sum.skipped,
+                                        sum.canceled,
+                                        sum.unknown,
+                                        sum.blocked,
+                                    ))
+                                    .small()
+                                    .color(t.muted),
+                                );
+                                ui.label(
+                                    RichText::new(format_age(now, batch.updated_at))
+                                        .small()
+                                        .color(t.muted),
+                                );
+                            });
+                            if let BulkBatchStatus::Paused { reason } = &batch.status {
+                                ui.label(RichText::new(reason).small().color(t.warning));
+                            }
+                            for item in &batch.items {
+                                let (item_lbl, item_col, reason) = match &item.status {
+                                    BulkItemStatus::Eligible => {
+                                        (s::BULK_ITEM_ELIGIBLE, t.muted, None)
+                                    }
+                                    BulkItemStatus::Blocked { reasons } => {
+                                        (s::BULK_ITEM_BLOCKED, t.error, Some(reasons.join("; ")))
+                                    }
+                                    BulkItemStatus::DuplicateDestination => (
+                                        s::BULK_ITEM_DUPLICATE,
+                                        t.error,
+                                        Some(s::BULK_DUPLICATE_NOTE.to_owned()),
+                                    ),
+                                    BulkItemStatus::Verified { verified_oid } => (
+                                        s::BULK_ITEM_VERIFIED,
+                                        t.ok,
+                                        Some(short_oid(Some(verified_oid)).to_owned()),
+                                    ),
+                                    BulkItemStatus::Rejected { sanitized_reason } => (
+                                        s::BULK_ITEM_REJECTED,
+                                        t.error,
+                                        Some(sanitized_reason.clone()),
+                                    ),
+                                    BulkItemStatus::Skipped { reason } => {
+                                        (s::BULK_ITEM_SKIPPED, t.warning, Some(reason.clone()))
+                                    }
+                                    BulkItemStatus::Canceled => {
+                                        (s::BULK_ITEM_CANCELED, t.muted, None)
+                                    }
+                                    BulkItemStatus::OutcomeUnknown { reason } => {
+                                        (s::BULK_ITEM_UNKNOWN, t.warning, Some(reason.clone()))
+                                    }
+                                };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(item_lbl).small().strong().color(item_col),
+                                    );
+                                    ui.label(
+                                        RichText::new(&item.repo_full_name).small().color(t.ink),
+                                    );
+                                    ui.label(
+                                        RichText::new(&item.destination_ref)
+                                            .monospace()
+                                            .small()
+                                            .color(t.muted),
+                                    );
+                                    if let Some(detail) = reason {
+                                        ui.label(RichText::new(detail).small().color(t.muted));
+                                    }
+                                });
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                if matches!(batch.status, BulkBatchStatus::Running)
+                                    && ui.button(s::BTN_STOP_BATCH).clicked()
+                                {
+                                    stop_batch_clicked = true;
+                                }
+                                if !matches!(batch.status, BulkBatchStatus::Running)
+                                    && !failed_ids.is_empty()
+                                    && ui.button(s::BTN_REVIEW_FAILED_BATCH).clicked()
+                                {
+                                    review_failed_ids = Some(failed_ids.clone());
+                                }
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+                ui.add_space(10.0);
+            }
+
             if self.operations.is_empty() {
                 Frame::new()
                     .fill(t.surface)
@@ -2332,6 +2873,12 @@ impl RepoPilotApp {
         }
         if let Some(url) = open_url {
             self.open_validated_github_url(ui.ctx(), &url);
+        }
+        if stop_batch_clicked {
+            self.send(AppCommand::StopBulkPush);
+        }
+        if let Some(checkout_ids) = review_failed_ids {
+            self.send(AppCommand::PrepareBulkPush { checkout_ids });
         }
     }
 
@@ -2679,6 +3226,149 @@ impl RepoPilotApp {
         }
     }
 
+    fn render_bulk_review_modal(&mut self, ctx: &Context, t: MossTokens) {
+        let Some(batch) = self.active_bulk_preview.clone() else {
+            return;
+        };
+        let mut cancel_clicked = false;
+        let mut confirm_clicked = false;
+        let eligible_count = batch.eligible_count();
+        let can_confirm = batch.can_confirm() && !self.bulk_submitting;
+        let confirm_label = s::bulk_confirm_label(eligible_count);
+
+        Window::new(s::BULK_REVIEW_TITLE)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(700.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                Frame::window(&ctx.global_style())
+                    .fill(t.surface)
+                    .stroke(Stroke::new(1.0, t.control_border))
+                    .inner_margin(Margin::same(18)),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(s::BULK_NO_ROLLBACK_NOTE)
+                        .small()
+                        .color(t.warning),
+                );
+                ui.add_space(8.0);
+
+                ui.label(
+                    RichText::new(format!("{} ({eligible_count})", s::BULK_ELIGIBLE_HEADING))
+                        .strong()
+                        .color(t.ok),
+                );
+                ScrollArea::vertical()
+                    .id_salt("rp_bulk_eligible_scroll")
+                    .max_height(150.0)
+                    .show(ui, |ui| {
+                        for item in batch.items.iter().filter(|i| i.status.is_eligible()) {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(&item.repo_full_name).strong().color(t.ink));
+                                ui.label(
+                                    RichText::new(&item.destination_url)
+                                        .monospace()
+                                        .small()
+                                        .color(t.muted),
+                                );
+                                ui.label(
+                                    RichText::new(&item.destination_ref)
+                                        .monospace()
+                                        .small()
+                                        .color(t.muted),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} commit(s)",
+                                        item.outgoing_commit_count
+                                    ))
+                                    .small()
+                                    .color(t.accent_text),
+                                );
+                            });
+                        }
+                    });
+
+                let blocked_items: Vec<_> = batch
+                    .items
+                    .iter()
+                    .filter(|i| !i.status.is_eligible())
+                    .collect();
+                if !blocked_items.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} ({})",
+                            s::BULK_BLOCKED_HEADING,
+                            blocked_items.len()
+                        ))
+                        .strong()
+                        .color(t.error),
+                    );
+                    ScrollArea::vertical()
+                        .id_salt("rp_bulk_blocked_scroll")
+                        .max_height(140.0)
+                        .show(ui, |ui| {
+                            for item in blocked_items {
+                                let detail = match &item.status {
+                                    BulkItemStatus::DuplicateDestination => {
+                                        s::BULK_DUPLICATE_NOTE.to_owned()
+                                    }
+                                    BulkItemStatus::Blocked { reasons } => reasons.join("; "),
+                                    _ => String::new(),
+                                };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(&item.repo_full_name).strong().color(t.ink),
+                                    );
+                                    ui.label(RichText::new(detail).small().color(t.error));
+                                });
+                            }
+                        });
+                }
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let cancel_resp = ui.button(s::BTN_CANCEL);
+                    if self.bulk_preview_just_opened {
+                        cancel_resp.request_focus();
+                        self.bulk_preview_just_opened = false;
+                    }
+                    if cancel_resp.clicked() {
+                        cancel_clicked = true;
+                    }
+                    let confirm_btn = egui::Button::new(
+                        RichText::new(&confirm_label)
+                            .color(if can_confirm {
+                                t.accent_fg
+                            } else {
+                                t.disabled_fg
+                            })
+                            .strong(),
+                    )
+                    .fill(if can_confirm { t.accent } else { t.disabled_bg });
+                    if ui.add_enabled(can_confirm, confirm_btn).clicked() {
+                        confirm_clicked = true;
+                    }
+                });
+            });
+
+        if cancel_clicked {
+            self.active_bulk_preview = None;
+            self.bulk_submitting = false;
+            self.send(AppCommand::CancelBulkPush {
+                batch_id: batch.batch_id,
+            });
+        } else if confirm_clicked {
+            self.bulk_submitting = true;
+            self.send(AppCommand::ConfirmBulkPush {
+                batch_id: batch.batch_id,
+            });
+        }
+    }
+
     fn render_relocate_modal(&mut self, ctx: &Context, t: MossTokens) {
         let Some(old_id) = self.relocate_target_id.clone() else {
             return;
@@ -2759,6 +3449,7 @@ impl eframe::App for RepoPilotApp {
                 Screen::Settings => self.render_settings_screen(ui, t),
             });
         self.render_push_review_modal(&ctx, t);
+        self.render_bulk_review_modal(&ctx, t);
         self.render_push_blocked_modal(&ctx, t);
         self.render_relocate_modal(&ctx, t);
     }

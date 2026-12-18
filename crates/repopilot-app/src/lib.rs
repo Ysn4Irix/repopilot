@@ -1,3 +1,4 @@
+pub mod bulk;
 pub mod commands;
 pub mod inventory;
 pub mod monitoring;

@@ -169,6 +169,74 @@ pub const BTN_COPY_DIAGNOSTIC: &str = "Copy sanitized diagnostic";
 pub const BTN_REFRESH_LOGS: &str = "Load recent logs";
 pub const OPERATIONS_LOGS_EMPTY: &str = "No diagnostic log entries loaded yet.";
 
+pub const BTN_SELECT_VISIBLE: &str = "Select visible";
+pub const BTN_CLEAR_SELECTION: &str = "Clear selection";
+pub const BTN_REVIEW_BULK_PUSH: &str = "Review bulk push";
+pub const BTN_STOP_BATCH: &str = "Stop remaining";
+pub const BTN_REVIEW_FAILED_BATCH: &str = "Review failed selection";
+pub const BTN_SAVE_GROUP: &str = "Save group";
+pub const BTN_DELETE_GROUP: &str = "Delete group";
+pub const BTN_DISMISS_ALERTS: &str = "Dismiss alerts";
+pub const BTN_ALL_GROUPS: &str = "All groups";
+pub const BULK_REVIEW_TITLE: &str = "Review bulk push batch";
+pub const BULK_ELIGIBLE_HEADING: &str = "Eligible (approved for sequential push)";
+pub const BULK_BLOCKED_HEADING: &str = "Blocked or duplicate (will not be sent)";
+pub const BULK_DUPLICATE_NOTE: &str = "Duplicate destination detected. Neither item will be sent.";
+pub const BULK_NO_ROLLBACK_NOTE: &str = "Executes one push at a time. Already-published repositories stay pushed if you stop or a later item fails.";
+pub const BULK_BATCHES_HEADING: &str = "Bulk push batches";
+pub const BULK_COL_SELECT: &str = "Sel";
+pub const BULK_BATCH_PREVIEWED: &str = "Previewed";
+pub const BULK_BATCH_RUNNING: &str = "Running";
+pub const BULK_BATCH_PAUSED: &str = "Paused";
+pub const BULK_BATCH_STOPPED: &str = "Stopped";
+pub const BULK_BATCH_COMPLETED: &str = "Completed";
+pub const BULK_ITEM_ELIGIBLE: &str = "Eligible";
+pub const BULK_ITEM_BLOCKED: &str = "Blocked";
+pub const BULK_ITEM_DUPLICATE: &str = "Duplicate destination";
+pub const BULK_ITEM_VERIFIED: &str = "Verified";
+pub const BULK_ITEM_REJECTED: &str = "Rejected";
+pub const BULK_ITEM_SKIPPED: &str = "Skipped";
+pub const BULK_ITEM_CANCELED: &str = "Canceled";
+pub const BULK_ITEM_UNKNOWN: &str = "Outcome unknown";
+pub const SETTINGS_GROUPS_HEADING: &str = "Saved groups";
+pub const SETTINGS_GROUP_NAME_LABEL: &str = "Group name";
+pub const SETTINGS_GROUP_HINT: &str = "Example: Core APIs";
+pub const SETTINGS_NO_GROUPS: &str =
+    "No saved groups yet. Select checkouts on Dashboard and save them as a group.";
+pub const SETTINGS_ALERTS_HEADING: &str = "In-app alerts (opt-in)";
+pub const SETTINGS_ALERTS_ENABLE: &str = "Enable coalesced in-app activity alerts";
+pub const SETTINGS_ALERTS_HIDE_PRIVATE: &str = "Hide private repository commit details in alerts";
+pub const SETTINGS_ALERTS_COMMITS: &str = "Alert on observed commits";
+pub const SETTINGS_ALERTS_TAGS: &str = "Alert on tag additions, moves, and removals";
+pub const SETTINGS_ALERTS_REWRITES: &str = "Alert on history rewrites";
+pub const SETTINGS_ALERTS_NOTE: &str = "Native Windows tray and toast bindings are deferred until a tray/toast crate is vetted. Alerts stay inside RepoPilot and coalesce bursts.";
+
+pub fn bulk_selection_label(total: usize, hidden: usize) -> String {
+    if hidden > 0 {
+        format!("{total} selected ({hidden} hidden by filters)")
+    } else {
+        format!("{total} selected")
+    }
+}
+
+pub fn bulk_confirm_label(eligible: usize) -> String {
+    let noun = if eligible == 1 { "repo" } else { "repos" };
+    format!("Push {eligible} approved {noun} sequentially")
+}
+
+pub fn bulk_summary_label(
+    verified: usize,
+    rejected: usize,
+    skipped: usize,
+    canceled: usize,
+    unknown: usize,
+    blocked: usize,
+) -> String {
+    format!(
+        "{verified} verified · {rejected} rejected · {skipped} skipped · {canceled} canceled · {unknown} unknown · {blocked} blocked"
+    )
+}
+
 pub const PUSH_REVIEW_TITLE: &str = "Review push plan";
 pub const PUSH_BLOCKED_TITLE: &str = "Push blocked";
 pub const PUSH_UNCOMMITTED_WARNING: &str =

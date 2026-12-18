@@ -1,7 +1,10 @@
 pub mod activity;
+pub mod bulk;
 pub mod checkout;
 pub mod freshness;
+pub mod groups;
 pub mod identity;
 pub mod monitoring;
+pub mod notifications;
 pub mod push;
 pub mod sync;

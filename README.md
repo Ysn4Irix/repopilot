@@ -2,7 +2,7 @@
 
 Local-first Windows 11 desktop dashboard for monitoring GitHub repositories (commits and tags), inspecting local Git checkouts, and safely pushing a single existing tracked HTTPS branch. Built in Rust with `eframe`/`egui` (`glow` backend), `git2` (vendored `libgit2` over WinHTTP), `reqwest`, `tokio`, `redb`, `notify`, and `keyring`.
 
-> **Current status:** Release candidate `0.1.0` prepared on `feature/m4-release-candidate` as a **portable Windows 11 x64 `.exe`/`.zip` package**. Automated checks (`fmt`, `clippy`, `54/54` tests covering `T01` to `T13` locally/mocked, `T14` release benchmarks, and live UIA probe) pass. External/manual checks (live GitHub sandbox push, WinHTTP bad-cert test, live `api.github.com` 235-repo/org PAT test, locked vault test, Narrator speech, DPI scaling, real NTFS junction cycle, and clean second-VM OpenGL launch) are tracked honestly in [docs/plans/repopilot-v1.md](docs/plans/repopilot-v1.md).
+> **Current status:** v0.1.0 RC is merged locally on `main` (`3774a14`) as a **portable Windows 11 x64 `.exe`/`.zip` package**. v1.1 selective sequential bulk pushes, saved groups, `redb` schema v2 migration, and opt-in coalesced in-app alerts are implemented locally on `feat/v1.1-bulk-and-groups` (62/62 active tests pass; native Windows tray/toast bindings remain deferred pending crate vetting). External/manual GA checks are tracked in [docs/ga-verification-checklist.md](docs/ga-verification-checklist.md).
 
 ## Requirements
 
@@ -70,6 +70,8 @@ cargo build --release --locked
 - Product requirements: [docs/RepoPilot-PRD.md](docs/RepoPilot-PRD.md)
 - Visual design tokens: [DESIGN.md](DESIGN.md)
 - v1.0 implementation plan: [docs/plans/repopilot-v1.md](docs/plans/repopilot-v1.md)
+- v1.1 implementation plan: [docs/plans/repopilot-v1.1.md](docs/plans/repopilot-v1.1.md)
+- GA verification checklist: [docs/ga-verification-checklist.md](docs/ga-verification-checklist.md)
 - M4 benchmarks: [docs/benchmarks-m4.md](docs/benchmarks-m4.md)
 - CI/CD workflow: [docs/ci-cd.md](docs/ci-cd.md)
 - Architecture & ADRs: [docs/architecture.md](docs/architecture.md)

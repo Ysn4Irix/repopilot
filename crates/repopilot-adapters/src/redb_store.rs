@@ -4,13 +4,15 @@ use std::path::{Path, PathBuf};
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use repopilot_app::ports::{OperationStorePort, PortError, PreferencesStorePort};
 use repopilot_domain::activity::{ActivityEvent, TagSnapshot};
+use repopilot_domain::bulk::BulkBatchRecord;
 use repopilot_domain::checkout::{AppPreferences, CheckoutRecord};
+use repopilot_domain::groups::SavedGroup;
 use repopilot_domain::monitoring::{
     BranchSnapshot, ConnectionRecord, GitHubRepoRecord, SourceSyncState,
 };
 use repopilot_domain::push::{OperationPhase, OperationRecord};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 const META_TABLE: TableDefinition<&str, u32> = TableDefinition::new("meta");
 const SNAPSHOTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("ref_snapshots");
@@ -24,9 +26,34 @@ const BRANCH_SNAPSHOTS_TABLE: TableDefinition<&str, &[u8]> =
     TableDefinition::new("branch_snapshots");
 const TAG_SNAPSHOTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("tag_snapshots");
 const SYNC_STATES_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("sync_states");
+const SAVED_GROUPS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("saved_groups");
+const BULK_BATCHES_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("bulk_batches");
 
 const KEY_SCHEMA_VERSION: &str = "schema_version";
 const KEY_APP_PREFERENCES: &str = "app_preferences";
+
+fn peek_schema_version(path: &Path) -> Result<Option<u32>, PortError> {
+    let db = Database::open(path).map_err(|e| PortError::Storage(e.to_string()))?;
+    let read_txn = db
+        .begin_read()
+        .map_err(|e| PortError::Storage(e.to_string()))?;
+    let meta = match read_txn.open_table(META_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(PortError::Storage(e.to_string())),
+    };
+    let existing = meta
+        .get(KEY_SCHEMA_VERSION)
+        .map_err(|e| PortError::Storage(e.to_string()))?
+        .map(|g| g.value());
+    Ok(existing)
+}
+
+fn backup_file_before_migration(path: &Path, from_version: u32) -> Result<PathBuf, PortError> {
+    let backup_path = path.with_extension(format!("v{from_version}.redb.bak"));
+    fs::copy(path, &backup_path).map_err(|e| PortError::Storage(e.to_string()))?;
+    Ok(backup_path)
+}
 
 #[derive(Debug)]
 pub struct RedbStore {
@@ -39,6 +66,21 @@ impl RedbStore {
     pub fn open(path: &Path) -> Result<Self, PortError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| PortError::Storage(e.to_string()))?;
+        }
+        if path.is_file() {
+            // Read and release the redb handle before copying; Windows locks open database files.
+            let existing = peek_schema_version(path)?;
+            if let Some(v) = existing
+                && v != CURRENT_SCHEMA_VERSION
+            {
+                let backup = backup_file_before_migration(path, v)?;
+                if v != 1 {
+                    return Err(PortError::Storage(format!(
+                        "schema version mismatch (found {v}, expected {CURRENT_SCHEMA_VERSION}); backup saved at {}",
+                        backup.display()
+                    )));
+                }
+            }
         }
         let db = Database::create(path).map_err(|e| PortError::Storage(e.to_string()))?;
         let store = Self {
@@ -67,16 +109,14 @@ impl RedbStore {
                 .map_err(|e| PortError::Storage(e.to_string()))?
                 .map(|g| g.value());
             match existing {
-                None => {
+                None | Some(1) => {
                     meta.insert(KEY_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION)
                         .map_err(|e| PortError::Storage(e.to_string()))?;
                 }
                 Some(v) if v == CURRENT_SCHEMA_VERSION => {}
                 Some(v) => {
-                    let backup = self.backup_before_migration(v)?;
                     return Err(PortError::Storage(format!(
-                        "schema version mismatch (found {v}, expected {CURRENT_SCHEMA_VERSION}); backup saved at {}",
-                        backup.display()
+                        "schema version mismatch (found {v}, expected {CURRENT_SCHEMA_VERSION})"
                     )));
                 }
             }
@@ -110,6 +150,12 @@ impl RedbStore {
             let _ = write_txn
                 .open_table(SYNC_STATES_TABLE)
                 .map_err(|e| PortError::Storage(e.to_string()))?;
+            let _ = write_txn
+                .open_table(SAVED_GROUPS_TABLE)
+                .map_err(|e| PortError::Storage(e.to_string()))?;
+            let _ = write_txn
+                .open_table(BULK_BATCHES_TABLE)
+                .map_err(|e| PortError::Storage(e.to_string()))?;
         }
         write_txn
             .commit()
@@ -117,11 +163,47 @@ impl RedbStore {
     }
 
     pub fn backup_before_migration(&self, from_version: u32) -> Result<PathBuf, PortError> {
-        let backup_path = self
-            .path
-            .with_extension(format!("v{from_version}.redb.bak"));
-        fs::copy(&self.path, &backup_path).map_err(|e| PortError::Storage(e.to_string()))?;
-        Ok(backup_path)
+        backup_file_before_migration(&self.path, from_version)
+    }
+
+    pub fn load_saved_groups(&self) -> Result<Vec<SavedGroup>, PortError> {
+        let mut groups: Vec<SavedGroup> = self.load_all_json(SAVED_GROUPS_TABLE)?;
+        groups.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        });
+        Ok(groups)
+    }
+
+    pub fn save_saved_groups(&self, groups: &[SavedGroup]) -> Result<(), PortError> {
+        let pairs: Vec<(String, Vec<u8>)> = groups
+            .iter()
+            .map(|g| {
+                serde_json::to_vec(g)
+                    .map(|b| (g.group_id.clone(), b))
+                    .map_err(|e| PortError::Storage(e.to_string()))
+            })
+            .collect::<Result<_, _>>()?;
+        self.replace_table_bytes(SAVED_GROUPS_TABLE, &pairs)
+    }
+
+    pub fn load_bulk_batches(&self) -> Result<Vec<BulkBatchRecord>, PortError> {
+        let mut batches: Vec<BulkBatchRecord> = self.load_all_json(BULK_BATCHES_TABLE)?;
+        batches.sort_by_key(|b| std::cmp::Reverse(b.updated_at));
+        Ok(batches)
+    }
+
+    pub fn save_bulk_batches(&self, batches: &[BulkBatchRecord]) -> Result<(), PortError> {
+        let pairs: Vec<(String, Vec<u8>)> = batches
+            .iter()
+            .map(|b| {
+                serde_json::to_vec(b)
+                    .map(|bytes| (b.batch_id.clone(), bytes))
+                    .map_err(|e| PortError::Storage(e.to_string()))
+            })
+            .collect::<Result<_, _>>()?;
+        self.replace_table_bytes(BULK_BATCHES_TABLE, &pairs)
     }
 
     pub fn load_operations(&self) -> Result<Vec<OperationRecord>, PortError> {
@@ -420,6 +502,8 @@ impl RedbStore {
             BRANCH_SNAPSHOTS_TABLE,
             TAG_SNAPSHOTS_TABLE,
             SYNC_STATES_TABLE,
+            SAVED_GROUPS_TABLE,
+            BULK_BATCHES_TABLE,
         ] {
             let mut tbl = write_txn
                 .open_table(def)
@@ -823,5 +907,47 @@ mod tests {
         };
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].repo_name, "api");
+    }
+
+    #[test]
+    fn t17_schema_v1_to_v2_migration_creates_backup_and_preserves_data() {
+        let Ok(tmp) = tempdir() else {
+            panic!("tempdir failed");
+        };
+        let db_path = tmp.path().join("v1.redb");
+        {
+            let db = Database::create(&db_path).unwrap_or_else(|e| panic!("{e}"));
+            let txn = db.begin_write().unwrap_or_else(|e| panic!("{e}"));
+            {
+                let mut meta = txn.open_table(META_TABLE).unwrap_or_else(|e| panic!("{e}"));
+                let _ = meta.insert(KEY_SCHEMA_VERSION, 1u32);
+                let mut ev = txn
+                    .open_table(EVENTS_TABLE)
+                    .unwrap_or_else(|e| panic!("{e}"));
+                let sample = ActivityEvent {
+                    id: "ev-v1".to_owned(),
+                    repo: RepoIdentity::github_com(1),
+                    ref_name: "refs/heads/main".to_owned(),
+                    kind: ActivityKind::CommitObserved,
+                    prior_target: None,
+                    current_target: Some("abc".to_owned()),
+                    observed_at: Utc::now(),
+                    read: false,
+                };
+                let bytes = serde_json::to_vec(&sample).unwrap_or_default();
+                let _ = ev.insert("ev-v1", bytes.as_slice());
+            }
+            txn.commit().unwrap_or_else(|e| panic!("{e}"));
+        }
+
+        let reopened = RedbStore::open(&db_path).unwrap_or_else(|e| panic!("{e}"));
+        let backup = db_path.with_extension("v1.redb.bak");
+        assert!(
+            backup.is_file(),
+            "expected pre-migration backup at {backup:?}"
+        );
+        assert_eq!(reopened.count_events().unwrap_or(0), 1);
+        assert!(reopened.load_saved_groups().unwrap_or_default().is_empty());
+        assert!(reopened.load_bulk_batches().unwrap_or_default().is_empty());
     }
 }

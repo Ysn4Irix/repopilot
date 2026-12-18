@@ -105,6 +105,13 @@ Measured on Windows 11 x64 (`12` logical cores) running `target/release/repopilo
 - **Real bug caught in M3:** `detect_lfs_requirement` originally called `repo.config().entries(Some("lfs.*"))`, which reads global/system Git for Windows configuration and falsely blocked non-LFS repositories. Fixed to check `.gitattributes` (`filter=lfs`), `.lfsconfig`, and `ConfigLevel::Local` `lfs.*` entries only.
 - `PushCoordinator` persists `InFlightPersisted` before sending, consumes each `preview_id` once, locks per `shared_git_dir_id`, verifies post-push OID via live remote read, and never auto-retries uncertain outcomes (`ReconcileOperation` updates to `"Commit found on remote (author not inferred)"` when matched).
 
+## v1.1 Bulk Pushes, Schema v2 Migration & In-App Alerts (ADR-011)
+
+- `redb` `CURRENT_SCHEMA_VERSION` is bumped from `1` to `2` with `saved_groups` and `bulk_batches` tables. Because Windows locks open database files (OS error 33), `RedbStore::open` reads `KEY_SCHEMA_VERSION` via `peek_schema_version` and drops the handle before copying `.v{n}.redb.bak` prior to migrating (`t17_schema_v1_to_v2_migration_creates_backup_and_preserves_data`).
+- `BulkPushCoordinator` (`repopilot-app::bulk`) executes approved items strictly one at a time through `PushCoordinator`, reusing `build_push_preview` and blocking duplicate normalized `(destination_url, destination_ref)` pairs before confirm. `Stop remaining` cancels only unsent items; `OutcomeUnknown` and auth errors pause the batch automatically.
+- `NotificationPreferences` defaults to `enabled: false` and `hide_private_subjects: true`, coalescing burst events inside RepoPilot with `coalesce_alerts`. Native Windows tray/toast crates are intentionally deferred until vetted (`AGENTS.md` section 10), keeping the active dependency graph unchanged with zero dead controls.
+- **v1.1 `T14` release check (schema v2):** `NFR-01` cold load `p50=69.55 ms` / `p95=87.46 ms`, `NFR-02` filter+sort `p50=0.009 ms` / `p95=0.079 ms`, `NFR-05` watcher edit-to-inspect `771.35 ms`, `NFR-07` pending op recovered `True`.
+
 ## PRD Section 10 Gate Check #1
 
 | Assumption | Status after M0 | Follow-up gate |
