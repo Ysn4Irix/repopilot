@@ -1,4 +1,4 @@
-RepoPilot v0.1.0 Third-Party Crate Licenses (x86_64-pc-windows-gnu)
+RepoPilot v1.1.0 Third-Party Crate Licenses (x86_64-pc-windows-gnu)
 Generated from: cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-gnu
 ==================================================================================================
 

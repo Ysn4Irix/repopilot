@@ -15,7 +15,7 @@ GitHub Actions workflow lives at `.github/workflows/ci.yml` and runs on pull req
 - Least-privilege default token: `permissions: contents: read`.
 - Third-party GitHub Actions pinned to full 40-character commit SHAs.
 - No secrets committed; future signing or release credentials live in GitHub Secrets.
-- Release artifacts are published only when a SemVer version tag (`vMAJOR.MINOR.PATCH`) is pushed.
+- Release artifacts are published only when a SemVer version tag (`vMAJOR.MINOR.PATCH`) is pushed. The portable zip bundles `repopilot.exe`, `README.md`, `CHANGELOG.md`, `THIRD_PARTY_LICENSES.txt`, and `LICENSE` (when present).
 
 ## Local equivalent
 

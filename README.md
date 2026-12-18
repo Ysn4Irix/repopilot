@@ -2,7 +2,7 @@
 
 Local-first Windows 11 desktop dashboard for monitoring GitHub repositories (commits and tags), inspecting local Git checkouts, and safely pushing a single existing tracked HTTPS branch. Built in Rust with `eframe`/`egui` (`glow` backend), `git2` (vendored `libgit2` over WinHTTP), `reqwest`, `tokio`, `redb`, `notify`, and `keyring`.
 
-> **Current status:** v0.1.0 RC is merged locally on `main` (`3774a14`) as a **portable Windows 11 x64 `.exe`/`.zip` package**. v1.1 selective sequential bulk pushes, saved groups, `redb` schema v2 migration, and opt-in coalesced in-app alerts are implemented locally on `feat/v1.1-bulk-and-groups` (62/62 active tests pass; native Windows tray/toast bindings remain deferred pending crate vetting). External/manual GA checks are tracked in [docs/ga-verification-checklist.md](docs/ga-verification-checklist.md).
+> **Current status:** `v1.1.0` prepared locally on `main` (not yet tagged or pushed) as a **portable Windows 11 x64 `.exe`/`.zip` package**, including local inventory, GitHub monitoring, safe single-branch HTTPS publishing, selective sequential bulk pushes, saved groups, `redb` schema v2 migration, and opt-in coalesced in-app alerts (native Windows tray/toast bindings deferred pending crate vetting). Automated checks, 10-minute idle soak (`NFR-04`), and 1,000-file watcher timing (`NFR-05`) pass; waived external/manual checks are recorded honestly in [docs/ga-verification-checklist.md](docs/ga-verification-checklist.md).
 
 ## Requirements
 

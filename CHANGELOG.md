@@ -2,14 +2,18 @@
 
 All notable changes to RepoPilot are documented in this file. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] - v1.1 features on `feat/v1.1-bulk-and-groups`
+## [1.1.0] - 2026-12-18
+
+Initial portable Windows 11 x64 release combining the M0-M4 baseline and v1.1 selective bulk pushes, saved groups, and opt-in coalesced in-app alerts.
 
 ### Added
 - **Selective sequential bulk pushes (`BULK-01` to `BULK-04`):** Explicit Dashboard `Sel` checkboxes, `Select visible` / `Clear selection` controls, hidden-selection disclosure when filters hide selected checkouts, duplicate-destination blocking across normalized `(url, ref)` pairs, **Bulk Push Review modal** (Cancel default focus, `Escape` cancels, confirm disabled when zero eligible), `BulkPushCoordinator` sequential execution via `PushCoordinator` with pause on `OutcomeUnknown` or auth failure, and **Operations** batch progress/summary cards with `Stop remaining` and `Review failed selection`.
 - **Saved groups and opt-in coalesced in-app alerts (`BULK-05`):** Persisted `saved_groups` and `bulk_batches` tables in `redb` schema v2, Dashboard group filter buttons, Settings saved-group editor, and opt-in coalesced in-app activity alerts (`enabled: false`, `hide_private_subjects: true` by default) hooked into both commit and tag observation diffs. Native Windows tray/toast bindings remain deferred pending crate vetting.
+- **1,000-file watcher benchmark (`NFR-05`):** Added `bench_t14::nfr05_thousand_file_watcher_multisample` (`10` samples: `p50=811.29 ms`, `p95=824.95 ms`, `max=824.95 ms`), plus 10-minute idle soak verification (`78`-`80.82 MB` RAM, `0.0497%` avg CPU, `CLOSED_CLEAN=True`).
 
 ### Fixed
 - Simplified `should_ignore_watch_path` in `repopilot-adapters` to resolve Rust 1.100 `clippy::needless_bool`.
+- Pinned explicit versions on internal workspace path dependencies in `Cargo.toml` to satisfy `cargo-deny` `wildcards = "deny"`.
 - Released the `redb` database handle in `RedbStore::open` before copying `.v{n}.redb.bak` backups so Windows mandatory file locks (OS error 33) do not break schema v1 -> v2 upgrades.
 - Preserved `prefs.notifications` in worker `SavePreferences` handling so UI preference saves cannot clobber concurrent notification toggle updates.
 
@@ -19,7 +23,11 @@ All notable changes to RepoPilot are documented in this file. Format follows [Ke
 ### Removed
 - Removed unused dependencies flagged by Rust 1.100 (`tracing-subscriber` workspace-wide, `tracing` from `repopilot-app`, and `thiserror` from `repopilot-domain`).
 
-## [0.1.0] - Unreleased (Release Candidate on `feature/m4-release-candidate`)
+### Known Limitations & Waivers
+- Native Windows tray/toast bindings remain deferred pending crate vetting; alerts stay in-app.
+- External/manual checks 1-5 in [docs/ga-verification-checklist.md](docs/ga-verification-checklist.md) (live disposable GitHub sandbox push, live `api.github.com` 235-repo/org PAT test, locked Credential Manager vault test, interactive Narrator/DPI pass, and clean second-VM OpenGL launch) were explicitly waived by the owner on 2026-12-18 for this release.
+
+## [0.1.0] - Pre-release baseline (not tagged separately)
 
 ### Added
 - **Local inventory (M1):** Folder-root scanner supporting linked worktrees, bare repository detection, exclusion rules, symlink/reparse-point cycle guards, permission-error isolation, `notify` file watcher (750 ms debounce) with 30 s active / 5 min inactive fallback checks, `GIT-01`/`GIT-02` graph comparison (synced, ahead, behind, diverged, unborn, detached, no upstream, shallow/unknown), on-demand changed-file listing, Favorite/Hide/Relocate/Forget/Open folder actions, and persisted `redb` cache/preferences.
