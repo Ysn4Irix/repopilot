@@ -286,3 +286,77 @@ fn t14_benchmark_profile_and_integrity() {
         "NFR-05 watch latency exceeded 3000 ms: {watch_latency_ms}"
     );
 }
+
+#[test]
+#[ignore = "NFR-05 1,000-file watcher multi-sample benchmark; run explicitly in release mode"]
+fn nfr05_thousand_file_watcher_multisample() {
+    let tmp = tempdir().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let watch_dir = tmp.path().join("thousand-file-repo");
+    let repo = Repository::init(&watch_dir).unwrap_or_else(|e| panic!("init failed: {e}"));
+
+    for i in 0..1000usize {
+        let dir = watch_dir.join(format!("pkg-{:02}", i % 20));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir failed: {e}"));
+        std::fs::write(dir.join(format!("file-{i:04}.txt")), format!("seed-{i}\n"))
+            .unwrap_or_else(|e| panic!("write failed: {e}"));
+    }
+
+    let mut index = repo.index().unwrap_or_else(|e| panic!("index failed: {e}"));
+    index
+        .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
+        .unwrap_or_else(|e| panic!("add_all failed: {e}"));
+    index.write().unwrap_or_else(|e| panic!("index write: {e}"));
+    let tree_id = index
+        .write_tree()
+        .unwrap_or_else(|e| panic!("write_tree failed: {e}"));
+    let tree = repo
+        .find_tree(tree_id)
+        .unwrap_or_else(|e| panic!("find_tree failed: {e}"));
+    let sig = Signature::now("Dev", "dev@example.com").unwrap_or_else(|e| panic!("sig: {e}"));
+    repo.commit(Some("refs/heads/main"), &sig, &sig, "init 1k", &tree, &[])
+        .unwrap_or_else(|e| panic!("commit failed: {e}"));
+    let _ = repo.set_head("refs/heads/main");
+
+    let (tx, rx) = mpsc::channel();
+    let mut watcher =
+        LocalCheckoutWatcher::start(tx).unwrap_or_else(|e| panic!("watcher failed: {e}"));
+    watcher.sync_paths(std::slice::from_ref(&watch_dir));
+    std::thread::sleep(Duration::from_millis(300));
+    while rx.try_recv().is_ok() {}
+
+    let mut samples_ms = Vec::with_capacity(10);
+    for round in 0..10usize {
+        let target = watch_dir
+            .join(format!("pkg-{:02}", round % 20))
+            .join(format!("file-{round:04}.txt"));
+        let edit_start = Instant::now();
+        std::fs::write(&target, format!("modified-round-{round}\n"))
+            .unwrap_or_else(|e| panic!("modify failed: {e}"));
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(_) => {
+                let rec = inspect_checkout_path(&watch_dir)
+                    .unwrap_or_else(|e| panic!("inspect failed: {e}"));
+                assert_eq!(rec.working_tree.unstaged, round + 1);
+                samples_ms.push(edit_start.elapsed().as_secs_f64() * 1000.0);
+            }
+            Err(e) => panic!("watcher did not emit event on round {round}: {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        while rx.try_recv().is_ok() {}
+    }
+
+    samples_ms.sort_by(f64::total_cmp);
+    let p50 = percentile(&samples_ms, 0.50);
+    let p95 = percentile(&samples_ms, 0.95);
+    let max_ms = samples_ms.last().copied().unwrap_or(0.0);
+    println!("NFR05_1K_FILES=1000");
+    println!("NFR05_1K_SAMPLES={}", samples_ms.len());
+    println!("NFR05_1K_P50_MS={p50:.2}");
+    println!("NFR05_1K_P95_MS={p95:.2}");
+    println!("NFR05_1K_MAX_MS={max_ms:.2}");
+
+    assert!(
+        p95 <= 3000.0,
+        "NFR-05 1,000-file watcher p95 exceeded 3000 ms: {p95}"
+    );
+}
