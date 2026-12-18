@@ -25,11 +25,11 @@ unwrap_used = "warn"
 expect_used = "warn"
 
 [workspace.dependencies]
-repopilot-domain = { path = "crates/repopilot-domain" }
-repopilot-strings = { path = "crates/repopilot-strings" }
-repopilot-app = { path = "crates/repopilot-app" }
-repopilot-adapters = { path = "crates/repopilot-adapters" }
-repopilot-ui = { path = "crates/repopilot-ui" }
+repopilot-domain = { version = "0.1.0", path = "crates/repopilot-domain" }
+repopilot-strings = { version = "0.1.0", path = "crates/repopilot-strings" }
+repopilot-app = { version = "0.1.0", path = "crates/repopilot-app" }
+repopilot-adapters = { version = "0.1.0", path = "crates/repopilot-adapters" }
+repopilot-ui = { version = "0.1.0", path = "crates/repopilot-ui" }
 
 anyhow = "1.0.105"
 jiff = { version = "1.1.1", default-features = false, features = ["std", "serde"] }
