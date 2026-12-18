@@ -3164,7 +3164,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "repopilot-adapters"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "git2",
  "hex",
@@ -3188,7 +3188,7 @@ dependencies = [
 
 [[package]]
 name = "repopilot-app"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "jiff",
  "repopilot-domain",
@@ -3198,7 +3198,7 @@ dependencies = [
 
 [[package]]
 name = "repopilot-desktop"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "eframe",
@@ -3211,7 +3211,7 @@ dependencies = [
 
 [[package]]
 name = "repopilot-domain"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "jiff",
  "serde",
@@ -3220,11 +3220,11 @@ dependencies = [
 
 [[package]]
 name = "repopilot-strings"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "repopilot-ui"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "eframe",
  "egui",

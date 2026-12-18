@@ -4,7 +4,7 @@
 
 Local-first Windows 11 x64 desktop dashboard for monitoring GitHub repositories (commits and tags), inspecting local Git checkouts, and publishing existing tracked HTTPS branches with explicit review before anything leaves your machine. Built in Rust with `eframe`/`egui` (`glow`), `git2` (vendored `libgit2` over WinHTTP), `reqwest` (`native-tls`/Schannel), `tokio`, `redb`, `notify`, `keyring`, and `jiff`.
 
-> **Current release:** `v1.1.0` (portable Windows 11 x64 `.exe`/`.zip` package). Local automated checks, the 10-minute idle soak (`NFR-04`), and the 1,000-file watcher benchmark (`NFR-05`) pass. External/manual checks 1-5 were explicitly waived by the project owner on 2026-12-18 and are recorded as waived in [docs/ga-verification-checklist.md](docs/ga-verification-checklist.md).
+> **Current release:** `v1.2.0` (prepared locally on `main`, not yet tagged or pushed; portable Windows 11 x64 `.exe`/`.zip` package). Local automated checks, the 10-minute idle soak (`NFR-04`), and the 1,000-file watcher benchmark (`NFR-05`) pass. External/manual checks 1-5 were explicitly waived by the project owner on 2026-12-18 and are recorded as waived in [docs/ga-verification-checklist.md](docs/ga-verification-checklist.md).
 
 ## Capabilities
 
@@ -22,7 +22,7 @@ Local-first Windows 11 x64 desktop dashboard for monitoring GitHub repositories 
 1. Download or build the portable zip (`repopilot-win64.zip` from a release, or `target\release\repopilot-desktop.exe` when building from source).
 2. Extract to any folder on Windows 11 x64 with OpenGL support. No preinstalled Git, Node.js, Python, VC++ redistributable, or database server is required.
 3. Run `repopilot.exe` (or `repopilot-desktop.exe`). Optional CLI flags:
-   - `--version`: prints `repopilot 1.1.0` and exits.
+   - `--version`: prints `repopilot 1.2.0` and exits (in release GUI-subsystem builds, redirect stdout such as `Start-Process -Wait -RedirectStandardOutput` to capture it).
    - `--self-check`: initializes the detached UI shell, prints theme, renderer, and cache path, and exits `0`.
 4. Add a local folder root from the Dashboard to work offline, or open **Settings** to connect a fine-grained GitHub PAT.
 

@@ -2,6 +2,18 @@
 
 All notable changes to RepoPilot are documented in this file. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-18
+
+### Added
+- **Brand icon (Branch Compass):** Added Moss Console vector/raster icon assets (`assets/repopilot-icon.svg`, `.png`, multi-size `.ico`, and `64x64` `.rgba`), wired the embedded desktop window and taskbar icon via `ViewportBuilder::with_icon` (zero new dependencies), and displayed the icon in `README.md`.
+
+### Fixed
+- **Release console popup:** Enabled `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` in `repopilot-desktop` so Windows release builds compile as `Windows GUI` and no longer open a `cmd` console window on launch (debug builds keep console output).
+- **Smooth button hover:** Set `animation_time = 0.18`, `expansion = 0.0`, and constant `1.0 px` hover borders in `repopilot-ui::theme` (keeping keyboard focus rings intact), and routed buttons through smooth `cubic_out` background-fade helpers with `0%` idle CPU overhead.
+
+### Changed
+- Polished `README.md` with verified capabilities, quick start/CLI flags, keyboard shortcuts, measured release benchmarks, publishing support matrix, security/privacy details, troubleshooting, and workspace layout.
+
 ## [1.1.0] - 2026-12-18
 
 Initial portable Windows 11 x64 release combining the M0-M4 baseline and v1.1 selective bulk pushes, saved groups, and opt-in coalesced in-app alerts.
