@@ -9,8 +9,15 @@ All notable changes to RepoPilot are documented in this file. Format follows [Ke
 - **Saved groups and opt-in coalesced in-app alerts (`BULK-05`):** Persisted `saved_groups` and `bulk_batches` tables in `redb` schema v2, Dashboard group filter buttons, Settings saved-group editor, and opt-in coalesced in-app activity alerts (`enabled: false`, `hide_private_subjects: true` by default) hooked into both commit and tag observation diffs. Native Windows tray/toast bindings remain deferred pending crate vetting.
 
 ### Fixed
+- Simplified `should_ignore_watch_path` in `repopilot-adapters` to resolve Rust 1.100 `clippy::needless_bool`.
 - Released the `redb` database handle in `RedbStore::open` before copying `.v{n}.redb.bak` backups so Windows mandatory file locks (OS error 33) do not break schema v1 -> v2 upgrades.
 - Preserved `prefs.notifications` in worker `SavePreferences` handling so UI preference saves cannot clobber concurrent notification toggle updates.
+
+### Changed
+- Replaced unmaintained `chrono` (`RUSTSEC-2026-0543`) across all crates with `jiff 1.1.1` (`std` + `serde`, `Unlicense OR MIT`, zero tzdb bloat; RFC 3339 wire-compatible with existing `cache.redb` timestamps).
+
+### Removed
+- Removed unused dependencies flagged by Rust 1.100 (`tracing-subscriber` workspace-wide, `tracing` from `repopilot-app`, and `thiserror` from `repopilot-domain`).
 
 ## [0.1.0] - Unreleased (Release Candidate on `feature/m4-release-candidate`)
 

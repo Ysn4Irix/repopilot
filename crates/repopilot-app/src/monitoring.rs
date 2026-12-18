@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use repopilot_domain::activity::ActivityEvent;
 use repopilot_domain::checkout::CheckoutRecord;
 use repopilot_domain::monitoring::{
@@ -72,9 +72,9 @@ pub fn deduplicate_events(
 pub fn enforce_retention(
     events: &mut Vec<ActivityEvent>,
     commits_by_repo: &mut BTreeMap<u64, Vec<CommitSummary>>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) {
-    let cutoff = now - Duration::days(ACTIVITY_RETENTION_DAYS);
+    let cutoff = now - SignedDuration::from_hours(ACTIVITY_RETENTION_DAYS * 24);
     events.retain(|e| e.observed_at >= cutoff);
     for list in commits_by_repo.values_mut() {
         list.sort_by_key(|a| std::cmp::Reverse(a.committed_at));
@@ -174,7 +174,7 @@ mod tests {
                 kind: ActivityKind::CommitObserved,
                 prior_target: None,
                 current_target: Some("abc".to_owned()),
-                observed_at: Utc::now(),
+                observed_at: Timestamp::now(),
                 read: false,
             },
             ActivityEvent {
@@ -184,7 +184,7 @@ mod tests {
                 kind: ActivityKind::CommitObserved,
                 prior_target: None,
                 current_target: Some("def".to_owned()),
-                observed_at: Utc::now(),
+                observed_at: Timestamp::now(),
                 read: false,
             },
         ];
@@ -196,7 +196,7 @@ mod tests {
 
     #[test]
     fn deduplicates_events_and_enforces_90_day_retention() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let fresh = ActivityEvent {
             id: "e1".to_owned(),
             repo: RepoIdentity::github_com(1),
@@ -209,7 +209,7 @@ mod tests {
         };
         let old = ActivityEvent {
             id: "e-old".to_owned(),
-            observed_at: now - Duration::days(120),
+            observed_at: now - SignedDuration::from_hours(120 * 24),
             ..fresh.clone()
         };
         let mut events = deduplicate_events(&[fresh.clone(), old], vec![fresh]);

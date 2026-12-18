@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::push::PushPlan;
@@ -50,8 +50,8 @@ pub enum BulkBatchStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BulkBatchRecord {
     pub batch_id: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
     pub status: BulkBatchStatus,
     pub items: Vec<BulkPushItem>,
 }
@@ -167,7 +167,7 @@ mod tests {
             expected_old_remote_oid: "old".to_owned(),
             outgoing_commit_count: 1,
             excluded_dirty_files: 0,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         });
         BulkPushItem {
             checkout_id: id.to_owned(),
@@ -218,8 +218,8 @@ mod tests {
 
         let batch = BulkBatchRecord {
             batch_id: "b1".to_owned(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
             status: BulkBatchStatus::Previewed,
             items,
         };
@@ -235,8 +235,8 @@ mod tests {
     fn batch_with_only_blocked_rows_cannot_confirm() {
         let batch = BulkBatchRecord {
             batch_id: "b2".to_owned(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
             status: BulkBatchStatus::Previewed,
             items: vec![mk_item(
                 "c1",

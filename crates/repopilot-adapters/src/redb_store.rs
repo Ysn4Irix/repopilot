@@ -727,7 +727,7 @@ impl PreferencesStorePort for RedbStore {
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+    use jiff::Timestamp;
     use repopilot_domain::activity::ActivityKind;
     use repopilot_domain::identity::{CheckoutId, RepoIdentity};
     use tempfile::tempdir;
@@ -752,7 +752,7 @@ mod tests {
                 kind: ActivityKind::TagAdded,
                 prior_target: None,
                 current_target: Some("abc".to_owned()),
-                observed_at: Utc::now(),
+                observed_at: Timestamp::now(),
                 read: false,
             };
             assert!(
@@ -770,7 +770,7 @@ mod tests {
                 proposed_new_oid: "new".to_owned(),
                 phase: OperationPhase::InFlightPersisted,
                 outcome: None,
-                updated_at: Utc::now(),
+                updated_at: Timestamp::now(),
             };
             assert!(store.save_operation(&op).is_ok());
         }
@@ -879,7 +879,7 @@ mod tests {
                 is_missing: false,
                 is_favorite: true,
                 is_hidden: false,
-                last_inspected_at: Utc::now(),
+                last_inspected_at: Timestamp::now(),
                 unsupported_reason: None,
                 linked_repo_id: None,
                 last_remote_check_at: None,
@@ -931,7 +931,7 @@ mod tests {
                     kind: ActivityKind::CommitObserved,
                     prior_target: None,
                     current_target: Some("abc".to_owned()),
-                    observed_at: Utc::now(),
+                    observed_at: Timestamp::now(),
                     read: false,
                 };
                 let bytes = serde_json::to_vec(&sample).unwrap_or_default();

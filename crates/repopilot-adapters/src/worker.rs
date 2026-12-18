@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use repopilot_app::bulk::BulkPushCoordinator;
 use repopilot_app::commands::{AppCommand, AppEvent};
 use repopilot_app::inventory::{apply_user_flags, merge_scan_results, relocate_checkout};
@@ -294,7 +294,7 @@ impl WorkerContext {
                     }
 
                     if last_background_tick.elapsed() >= Duration::from_secs(30) {
-                        self.run_scheduled_poll_if_due(Utc::now());
+                        self.run_scheduled_poll_if_due(Timestamp::now());
                         last_background_tick = Instant::now();
                     }
                 }
@@ -503,10 +503,10 @@ impl WorkerContext {
                 self.emit_event(AppEvent::DiagnosticsLoaded { lines });
             }
             AppCommand::RefreshGitHubAll => {
-                self.refresh_github_all(true, Utc::now());
+                self.refresh_github_all(true, Timestamp::now());
             }
             AppCommand::RefreshGitHubRepo { repo_id } => {
-                self.refresh_github_repo(repo_id, true, Utc::now());
+                self.refresh_github_repo(repo_id, true, Timestamp::now());
             }
             AppCommand::ToggleRepoMonitored { repo_id, monitored } => {
                 if let Some(repo) = self
@@ -629,7 +629,7 @@ impl WorkerContext {
             owner_scope: owner_scope.trim().to_owned(),
             credential_handle: handle,
             persistence_label: persistence.to_owned(),
-            last_validated_at: Some(Utc::now()),
+            last_validated_at: Some(Timestamp::now()),
             last_error: None,
             allow_push,
         };
@@ -645,8 +645,8 @@ impl WorkerContext {
             "Connected to GitHub as {} ({persistence})",
             user.login
         )));
-        self.refresh_connection_inventory(&connection_id, true, Utc::now());
-        self.refresh_github_repos_for_connection(&connection_id, true, Utc::now());
+        self.refresh_connection_inventory(&connection_id, true, Timestamp::now());
+        self.refresh_github_repos_for_connection(&connection_id, true, Timestamp::now());
         self.emit_monitoring_updated();
     }
 
@@ -850,9 +850,9 @@ impl WorkerContext {
             }
         }
         self.batch_counter += 1;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let batch = BulkBatchRecord {
-            batch_id: format!("bulk-{}-{}", now.timestamp_millis(), self.batch_counter),
+            batch_id: format!("bulk-{}-{}", now.as_millisecond(), self.batch_counter),
             created_at: now,
             updated_at: now,
             status: BulkBatchStatus::Previewed,
@@ -1005,7 +1005,7 @@ impl WorkerContext {
             name,
             checkout_ids,
             repo_ids,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         };
         self.saved_groups.retain(|g| g.group_id != group_id);
         self.saved_groups.push(group);
@@ -1253,7 +1253,7 @@ impl WorkerContext {
         self.preview_counter += 1;
         let preview_id = format!(
             "pv-{}-{}",
-            Utc::now().timestamp_millis(),
+            Timestamp::now().as_millisecond(),
             self.preview_counter
         );
         let plan = PushPlan {
@@ -1269,7 +1269,7 @@ impl WorkerContext {
             expected_old_remote_oid: expected_old_oid,
             outgoing_commit_count: outgoing_commits.len(),
             excluded_dirty_files: checkout.working_tree.total_dirty(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         };
         let mut preflight_notes = Vec::new();
         if let Some(branch) = extract_remote_branch_name(&plan.destination_ref)
@@ -1328,7 +1328,7 @@ impl WorkerContext {
                 proposed_new_oid: plan.proposed_commit_oid,
                 phase: OperationPhase::Completed,
                 outcome: Some(PushOutcome::Canceled),
-                updated_at: Utc::now(),
+                updated_at: Timestamp::now(),
             };
             let _ = self.store.save_operation(&rec);
             self.operations = self.store.load_operations().unwrap_or_default();
@@ -1514,7 +1514,7 @@ impl WorkerContext {
                 op.outcome = Some(PushOutcome::Verified {
                     verified_oid: remote_oid,
                 });
-                op.updated_at = Utc::now();
+                op.updated_at = Timestamp::now();
                 let _ = self.store.save_operation(&op);
                 self.operations[op_idx] = op;
                 self.refresh_single(&checkout.checkout_id.0, &checkout.canonical_path);
@@ -1531,7 +1531,7 @@ impl WorkerContext {
                     reason: "Proposed commit not found on remote. Refresh and review again."
                         .to_owned(),
                 });
-                op.updated_at = Utc::now();
+                op.updated_at = Timestamp::now();
                 let _ = self.store.save_operation(&op);
                 self.operations[op_idx] = op;
                 self.emit_event(AppEvent::OperationsUpdated {
@@ -1587,7 +1587,7 @@ impl WorkerContext {
         )
     }
 
-    fn run_scheduled_poll_if_due(&mut self, now: DateTime<Utc>) {
+    fn run_scheduled_poll_if_due(&mut self, now: Timestamp) {
         if self.prefs.offline_mode || self.prefs.background_paused || self.connections.is_empty() {
             return;
         }
@@ -1599,7 +1599,7 @@ impl WorkerContext {
         self.refresh_github_all(false, now);
     }
 
-    fn refresh_github_all(&mut self, interactive: bool, now: DateTime<Utc>) {
+    fn refresh_github_all(&mut self, interactive: bool, now: Timestamp) {
         if self.prefs.offline_mode {
             let conn_ids: Vec<String> = self
                 .connections
@@ -1654,7 +1654,7 @@ impl WorkerContext {
         &mut self,
         connection_id: &str,
         interactive: bool,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) {
         let Some(conn) = self
             .connections
@@ -1764,7 +1764,7 @@ impl WorkerContext {
         &mut self,
         connection_id: &str,
         interactive: bool,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) {
         let repo_ids: Vec<u64> = self
             .github_repos
@@ -1788,7 +1788,7 @@ impl WorkerContext {
         }
     }
 
-    fn refresh_github_repo(&mut self, repo_id: u64, interactive: bool, now: DateTime<Utc>) {
+    fn refresh_github_repo(&mut self, repo_id: u64, interactive: bool, now: Timestamp) {
         if self.prefs.offline_mode {
             return;
         }
@@ -2061,7 +2061,7 @@ impl WorkerContext {
         &mut self,
         repo: &GitHubRepoRecord,
         token: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) {
         let targets: Vec<(String, String, String, String)> = self
             .checkouts
@@ -2123,7 +2123,7 @@ impl WorkerContext {
         &mut self,
         repo_id: u64,
         branch: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) {
         let mut changed = false;
         for row in &mut self.checkouts {
@@ -2194,8 +2194,8 @@ impl WorkerContext {
         &mut self,
         source_key: &str,
         err: &PortError,
-        now: DateTime<Utc>,
-    ) -> (FailureCategory, String, Option<DateTime<Utc>>) {
+        now: Timestamp,
+    ) -> (FailureCategory, String, Option<Timestamp>) {
         let raw = err.to_string();
         let sanitized = self.sanitizer.sanitize(&raw);
         let lower = raw.to_ascii_lowercase();
@@ -2212,7 +2212,7 @@ impl WorkerContext {
             *attempt = attempt.saturating_add(1);
             (
                 FailureCategory::RateLimited,
-                Some(now + chrono::Duration::seconds(wait_secs)),
+                Some(now + SignedDuration::from_secs(wait_secs)),
             )
         } else if lower.contains("403") {
             (FailureCategory::ForbiddenPolicy, None)
@@ -2227,7 +2227,7 @@ impl WorkerContext {
             *attempt = attempt.saturating_add(1);
             (
                 FailureCategory::NetworkError,
-                Some(now + chrono::Duration::seconds(wait_secs)),
+                Some(now + SignedDuration::from_secs(wait_secs)),
             )
         };
         self.log_sanitized(&sanitized);
@@ -2251,13 +2251,13 @@ impl WorkerContext {
         {
             conn.last_error = error;
             if conn.last_error.is_none() {
-                conn.last_validated_at = Some(Utc::now());
+                conn.last_validated_at = Some(Timestamp::now());
             }
             let _ = self.store.save_connections(&self.connections);
         }
     }
 
-    fn update_repo_error(&mut self, repo_id: u64, error: Option<String>, now: DateTime<Utc>) {
+    fn update_repo_error(&mut self, repo_id: u64, error: Option<String>, now: Timestamp) {
         if let Some(repo) = self
             .github_repos
             .iter_mut()
@@ -2274,7 +2274,7 @@ impl WorkerContext {
         source_key: &str,
         etag: Option<String>,
         complete: bool,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) {
         self.sync_states.insert(
             source_key.to_owned(),
@@ -2296,8 +2296,8 @@ impl WorkerContext {
         source_key: &str,
         category: FailureCategory,
         error: String,
-        retry_after: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
+        retry_after: Option<Timestamp>,
+        now: Timestamp,
     ) {
         let prev = self.sync_states.get(source_key);
         let etag = prev.and_then(|s| s.etag.clone());
@@ -2317,7 +2317,7 @@ impl WorkerContext {
         );
     }
 
-    fn source_is_due(&self, source_key: &str, interval_secs: i64, now: DateTime<Utc>) -> bool {
+    fn source_is_due(&self, source_key: &str, interval_secs: i64, now: Timestamp) -> bool {
         if !self.retry_window_elapsed(source_key, now) {
             return false;
         }
@@ -2328,7 +2328,7 @@ impl WorkerContext {
         is_source_overdue(last_attempt, interval_secs, now)
     }
 
-    fn retry_window_elapsed(&self, source_key: &str, now: DateTime<Utc>) -> bool {
+    fn retry_window_elapsed(&self, source_key: &str, now: Timestamp) -> bool {
         self.sync_states
             .get(source_key)
             .and_then(|s| s.retry_after)
@@ -2359,7 +2359,9 @@ impl WorkerContext {
     }
 
     fn log_sanitized(&self, line: &str) {
-        let _ = self.logger.append_line(&self.sanitizer, Utc::now(), line);
+        let _ = self
+            .logger
+            .append_line(&self.sanitizer, Timestamp::now(), line);
     }
 
     fn emit_event(&self, event: AppEvent) {
@@ -2895,7 +2897,7 @@ mod tests {
 
         // Background pause blocks scheduled polling, but manual refresh still runs.
         ctx.handle_command(AppCommand::SetBackgroundPaused(true), &mut watcher);
-        ctx.run_scheduled_poll_if_due(Utc::now() + chrono::Duration::hours(1));
+        ctx.run_scheduled_poll_if_due(Timestamp::now() + SignedDuration::from_hours(1));
         ctx.handle_command(AppCommand::RefreshGitHubAll, &mut watcher);
         assert_eq!(ctx.github_repos.len(), 1);
 
@@ -3227,7 +3229,7 @@ mod tests {
             owner_scope: "acme".to_owned(),
             credential_handle: "conn-1".to_owned(),
             persistence_label: PERSISTENCE_SESSION.to_owned(),
-            last_validated_at: Some(Utc::now()),
+            last_validated_at: Some(Timestamp::now()),
             last_error: None,
             allow_push,
         });
@@ -3243,7 +3245,7 @@ mod tests {
             is_fork: false,
             monitored: true,
             is_favorite: false,
-            last_checked_at: Some(Utc::now()),
+            last_checked_at: Some(Timestamp::now()),
             last_error: None,
             last_etag: None,
             latest_commit_oid: None,

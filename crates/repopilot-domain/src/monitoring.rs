@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::activity::{ActivityEvent, ActivityKind};
@@ -15,7 +15,7 @@ pub struct ConnectionRecord {
     pub owner_scope: String,
     pub credential_handle: String,
     pub persistence_label: String,
-    pub last_validated_at: Option<DateTime<Utc>>,
+    pub last_validated_at: Option<Timestamp>,
     pub last_error: Option<String>,
     #[serde(default)]
     pub allow_push: bool,
@@ -34,14 +34,14 @@ pub struct GitHubRepoRecord {
     pub is_fork: bool,
     pub monitored: bool,
     pub is_favorite: bool,
-    pub last_checked_at: Option<DateTime<Utc>>,
+    pub last_checked_at: Option<Timestamp>,
     pub last_error: Option<String>,
     pub last_etag: Option<String>,
     pub latest_commit_oid: Option<String>,
     pub latest_commit_subject: Option<String>,
-    pub latest_commit_time: Option<DateTime<Utc>>,
+    pub latest_commit_time: Option<Timestamp>,
     pub latest_tag_name: Option<String>,
-    pub latest_tag_observed_at: Option<DateTime<Utc>>,
+    pub latest_tag_observed_at: Option<Timestamp>,
     pub tag_scan_incomplete: bool,
 }
 
@@ -51,7 +51,7 @@ pub struct BranchSnapshot {
     pub branch_name: String,
     pub tip_oid: String,
     pub generation: u64,
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,7 +61,7 @@ pub struct CommitSummary {
     pub parent_oids: Vec<String>,
     pub subject: String,
     pub author: String,
-    pub committed_at: DateTime<Utc>,
+    pub committed_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,10 +80,10 @@ pub enum FailureCategory {
 pub struct SourceSyncState {
     pub source_key: String,
     pub etag: Option<String>,
-    pub last_attempt: Option<DateTime<Utc>>,
-    pub last_success: Option<DateTime<Utc>>,
+    pub last_attempt: Option<Timestamp>,
+    pub last_success: Option<Timestamp>,
     pub complete: bool,
-    pub retry_after: Option<DateTime<Utc>>,
+    pub retry_after: Option<Timestamp>,
     pub failure_category: Option<FailureCategory>,
     pub last_error: Option<String>,
 }
@@ -105,7 +105,7 @@ pub fn diff_branch_commits(
     incoming_commits_newest_first: &[CommitSummary],
     new_tip_oid: &str,
     generation: u64,
-    observed_at: DateTime<Utc>,
+    observed_at: Timestamp,
     page_complete: bool,
 ) -> BranchDiffResult {
     let ref_name = format!("refs/heads/{branch_name}");
@@ -218,14 +218,14 @@ pub fn compute_backoff_seconds(attempt: u32, jitter_fraction: f32) -> i64 {
 
 /// Returns true once when a job is overdue (for example after system sleep) without replaying missed ticks.
 pub fn is_source_overdue(
-    last_attempt: Option<DateTime<Utc>>,
+    last_attempt: Option<Timestamp>,
     interval_secs: i64,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> bool {
     let Some(last) = last_attempt else {
         return true;
     };
-    now.signed_duration_since(last) >= Duration::seconds(interval_secs.max(1))
+    now.duration_since(last) >= SignedDuration::from_secs(interval_secs.max(1))
 }
 
 #[cfg(test)]
@@ -239,14 +239,14 @@ mod tests {
             parent_oids: parent.into_iter().map(str::to_owned).collect(),
             subject: format!("commit {oid}"),
             author: "dev".to_owned(),
-            committed_at: Utc::now(),
+            committed_at: Timestamp::now(),
         }
     }
 
     #[test]
     fn t05_baseline_fast_forward_partial_gap_and_rewrite() {
         let repo = RepoIdentity::github_com(99);
-        let now = Utc::now();
+        let now = Timestamp::now();
         let initial = diff_branch_commits(
             &repo,
             "main",
@@ -362,11 +362,15 @@ mod tests {
     fn backoff_is_bounded_and_sleep_recovery_runs_once() {
         assert_eq!(compute_backoff_seconds(0, 0.0), 15);
         assert_eq!(compute_backoff_seconds(20, 1.0), 1800);
-        let now = Utc::now();
+        let now = Timestamp::now();
         assert!(is_source_overdue(None, 300, now));
-        assert!(is_source_overdue(Some(now - Duration::hours(5)), 300, now));
+        assert!(is_source_overdue(
+            Some(now - SignedDuration::from_hours(5)),
+            300,
+            now
+        ));
         assert!(!is_source_overdue(
-            Some(now - Duration::seconds(60)),
+            Some(now - SignedDuration::from_secs(60)),
             300,
             now
         ));

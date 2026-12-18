@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -15,7 +15,7 @@ pub struct TagEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TagSnapshot {
     pub generation: u64,
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Timestamp,
     pub tags: BTreeMap<String, TagEntry>,
 }
 
@@ -36,7 +36,7 @@ pub struct ActivityEvent {
     pub kind: ActivityKind,
     pub prior_target: Option<String>,
     pub current_target: Option<String>,
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Timestamp,
     pub read: bool,
 }
 
@@ -159,7 +159,7 @@ mod tests {
         let repo = RepoIdentity::github_com(42);
         let snap1 = TagSnapshot {
             generation: 1,
-            observed_at: Utc::now(),
+            observed_at: Timestamp::now(),
             tags: BTreeMap::from([entry("refs/tags/v1.0.0", "aaa", Some("111"))]),
         };
         let baseline = diff_tag_snapshots(&repo, None, &snap1, true);
@@ -168,7 +168,7 @@ mod tests {
 
         let partial = TagSnapshot {
             generation: 2,
-            observed_at: Utc::now(),
+            observed_at: Timestamp::now(),
             tags: BTreeMap::new(),
         };
         let res = diff_tag_snapshots(&repo, Some(&snap1), &partial, false);
@@ -182,12 +182,12 @@ mod tests {
         let repo = RepoIdentity::github_com(42);
         let snap1 = TagSnapshot {
             generation: 1,
-            observed_at: Utc::now(),
+            observed_at: Timestamp::now(),
             tags: BTreeMap::from([entry("refs/tags/v1.0.0", "tag_old", Some("commit_same"))]),
         };
         let snap2 = TagSnapshot {
             generation: 2,
-            observed_at: Utc::now(),
+            observed_at: Timestamp::now(),
             tags: BTreeMap::from([entry("refs/tags/v1.0.0", "tag_new", Some("commit_same"))]),
         };
         let moved = diff_tag_snapshots(&repo, Some(&snap1), &snap2, true);
@@ -196,7 +196,7 @@ mod tests {
 
         let snap3 = TagSnapshot {
             generation: 3,
-            observed_at: Utc::now(),
+            observed_at: Timestamp::now(),
             tags: BTreeMap::new(),
         };
         let removed = diff_tag_snapshots(&repo, Some(&snap2), &snap3, true);
@@ -204,7 +204,7 @@ mod tests {
 
         let snap4 = TagSnapshot {
             generation: 4,
-            observed_at: Utc::now(),
+            observed_at: Timestamp::now(),
             tags: BTreeMap::from([entry("refs/tags/v1.0.0", "tag_new", Some("commit_same"))]),
         };
         let recreated = diff_tag_snapshots(&repo, Some(&snap3), &snap4, true);

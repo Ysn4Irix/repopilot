@@ -13,14 +13,10 @@ pub fn should_ignore_watch_path(path: &Path) -> bool {
         .to_string_lossy()
         .replace('\\', "/")
         .to_ascii_lowercase();
-    if normalized.contains("/.git/objects/")
+    normalized.contains("/.git/objects/")
         || normalized.contains("/.git/logs/")
         || normalized.contains("/.git/hooks/")
         || normalized.ends_with(".lock")
-    {
-        return true;
-    }
-    false
 }
 
 /// Watches checkout directories and emits coalesced checkout IDs after a 750 ms quiet window.

@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{CheckoutId, RemoteTransport, RepoIdentity};
@@ -118,7 +118,7 @@ pub struct OutgoingCommit {
     pub short_oid: String,
     pub subject: String,
     pub author: String,
-    pub committed_at: DateTime<Utc>,
+    pub committed_at: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,7 +163,7 @@ pub struct PushPlan {
     pub expected_old_remote_oid: String,
     pub outgoing_commit_count: usize,
     pub excluded_dirty_files: usize,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,7 +192,7 @@ pub struct OperationRecord {
     pub proposed_new_oid: String,
     pub phase: OperationPhase,
     pub outcome: Option<PushOutcome>,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 #[cfg(test)]

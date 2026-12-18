@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::activity::ActivityKind;
@@ -35,7 +35,7 @@ pub struct PendingAlert {
     pub is_private: bool,
     pub kind: ActivityKind,
     pub detail: String,
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,7 +44,7 @@ pub struct CoalescedAlert {
     pub title: String,
     pub body: String,
     pub event_ids: Vec<String>,
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Timestamp,
 }
 
 /// Deduplicates alerts, coalesces bursts, and hides private commit subjects when enabled (BULK-05).
@@ -73,7 +73,7 @@ pub fn coalesce_alerts(
         return Vec::new();
     }
 
-    let window = Duration::seconds(prefs.burst_window_secs.max(1));
+    let window = SignedDuration::from_secs(prefs.burst_window_secs.max(1));
     let mut sorted = eligible;
     sorted.sort_by_key(|a| a.observed_at);
 
@@ -81,7 +81,7 @@ pub fn coalesce_alerts(
     for alert in sorted {
         if let Some(last_group) = groups.last_mut()
             && let Some(anchor) = last_group.first()
-            && alert.observed_at.signed_duration_since(anchor.observed_at) <= window
+            && alert.observed_at.duration_since(anchor.observed_at) <= window
         {
             last_group.push(alert);
             continue;
@@ -132,7 +132,7 @@ mod tests {
 
     #[test]
     fn t18_notification_coalescing_dedup_and_private_redaction() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut seen = HashSet::new();
         let alerts = vec![
             PendingAlert {
@@ -149,7 +149,7 @@ mod tests {
                 is_private: true,
                 kind: ActivityKind::CommitObserved,
                 detail: "secret commit subject".to_owned(),
-                observed_at: now + Duration::seconds(2),
+                observed_at: now + SignedDuration::from_secs(2),
             },
         ];
 
@@ -179,7 +179,7 @@ mod tests {
                 is_private: false,
                 kind: ActivityKind::CommitObserved,
                 detail: "feat: one".to_owned(),
-                observed_at: now + Duration::seconds(60),
+                observed_at: now + SignedDuration::from_secs(60),
             },
             PendingAlert {
                 event_id: "b2".to_owned(),
@@ -187,7 +187,7 @@ mod tests {
                 is_private: false,
                 kind: ActivityKind::TagAdded,
                 detail: "v2.0.0".to_owned(),
-                observed_at: now + Duration::seconds(70),
+                observed_at: now + SignedDuration::from_secs(70),
             },
         ];
         let grouped = coalesce_alerts(&mut seen, &burst, &on);

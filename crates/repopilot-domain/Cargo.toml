@@ -9,7 +9,6 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-chrono.workspace = true
+jiff.workspace = true
 serde.workspace = true
-thiserror.workspace = true
 url.workspace = true

@@ -5,12 +5,12 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::mpsc;
 
-use chrono::Utc;
 use egui::{
     Align, CentralPanel, ComboBox, Context, Frame, Key, Layout, Margin, Modifiers, Panel, RichText,
     ScrollArea, Stroke, Vec2, Window,
 };
 use egui_extras::{Column, TableBuilder};
+use jiff::Timestamp;
 use repopilot_app::commands::{AppCommand, AppEvent};
 use repopilot_app::inventory::{apply_user_flags, forget_checkout};
 use repopilot_domain::activity::ActivityEvent;
@@ -1248,7 +1248,7 @@ impl RepoPilotApp {
         visible: &[DashboardRow],
         max_height: f32,
     ) {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut clicked_sort: Option<SortKey> = None;
         let mut select_next: Option<DashboardSelection> = None;
         let mut open_folder_path: Option<String> = None;
@@ -1894,7 +1894,7 @@ impl RepoPilotApp {
             ui.label(RichText::new(s::ACTIVITY_EMPTY).small().color(t.muted));
             return;
         }
-        let now = Utc::now();
+        let now = Timestamp::now();
         for ev in matching {
             let line = format!(
                 "{} · {} · {} ({} -> {}) · {}",
@@ -2009,7 +2009,7 @@ impl RepoPilotApp {
             return;
         }
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut mark_read_id: Option<String> = None;
         ScrollArea::vertical().show(ui, |ui| {
             for ev in filtered {
@@ -2146,7 +2146,7 @@ impl RepoPilotApp {
             } else {
                 let mut disconnect_id: Option<String> = None;
                 let mut toggle_push: Option<(String, bool)> = None;
-                let now = Utc::now();
+                let now = Timestamp::now();
                 for conn in &self.connections {
                     Frame::new()
                         .fill(t.surface)
@@ -2600,7 +2600,7 @@ impl RepoPilotApp {
         let mut open_url: Option<String> = None;
         let mut stop_batch_clicked = false;
         let mut review_failed_ids: Option<Vec<String>> = None;
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         ScrollArea::vertical().show(ui, |ui| {
             if !self.bulk_batches.is_empty() {

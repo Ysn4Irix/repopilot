@@ -2,7 +2,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
 use url::Url;
 
 /// Redacts registered secrets, auth header values, and embedded URL credentials before logging.
@@ -97,16 +99,15 @@ impl RotatingLogWriter {
     pub fn append_line(
         &self,
         sanitizer: &LogSanitizer,
-        now: DateTime<Utc>,
+        now: Timestamp,
         line: &str,
     ) -> std::io::Result<PathBuf> {
         fs::create_dir_all(&self.dir)?;
-        let path = self
-            .dir
-            .join(format!("repopilot-{}.log", now.format("%Y-%m-%d")));
+        let day = TimeZone::UTC.to_datetime(now).date();
+        let path = self.dir.join(format!("repopilot-{day}.log"));
         let clean = sanitizer.sanitize(line);
         let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-        writeln!(file, "{} {}", now.to_rfc3339(), clean)?;
+        writeln!(file, "{now} {clean}")?;
         self.prune_expired(now)?;
         Ok(path)
     }
@@ -142,8 +143,10 @@ impl RotatingLogWriter {
         collected
     }
 
-    fn prune_expired(&self, now: DateTime<Utc>) -> std::io::Result<()> {
-        let cutoff = now.date_naive() - Duration::days(self.retention_days);
+    fn prune_expired(&self, now: Timestamp) -> std::io::Result<()> {
+        let cutoff = TimeZone::UTC
+            .to_datetime(now - SignedDuration::from_hours(self.retention_days * 24))
+            .date();
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -153,7 +156,7 @@ impl RotatingLogWriter {
             if let Some(date_part) = name_str
                 .strip_prefix("repopilot-")
                 .and_then(|s| s.strip_suffix(".log"))
-                && let Ok(file_date) = chrono::NaiveDate::parse_from_str(date_part, "%Y-%m-%d")
+                && let Ok(file_date) = date_part.parse::<Date>()
                 && file_date < cutoff
             {
                 let _ = fs::remove_file(entry.path());
@@ -189,14 +192,14 @@ mod tests {
             panic!("tempdir failed");
         };
         let writer = RotatingLogWriter::new(tmp.path().to_path_buf(), 30);
-        let old = Utc::now() - Duration::days(45);
-        let old_path = tmp
-            .path()
-            .join(format!("repopilot-{}.log", old.format("%Y-%m-%d")));
+        let old = TimeZone::UTC
+            .to_datetime(Timestamp::now() - SignedDuration::from_hours(45 * 24))
+            .date();
+        let old_path = tmp.path().join(format!("repopilot-{old}.log"));
         assert!(fs::write(&old_path, "old").is_ok());
 
         let sanitizer = LogSanitizer::new();
-        let written = writer.append_line(&sanitizer, Utc::now(), "Bearer abcdef123");
+        let written = writer.append_line(&sanitizer, Timestamp::now(), "Bearer abcdef123");
         assert!(written.is_ok());
         assert!(!old_path.exists());
     }

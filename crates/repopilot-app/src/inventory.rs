@@ -106,7 +106,7 @@ pub fn forget_checkout(records: &mut Vec<CheckoutRecord>, prefs: &mut AppPrefere
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+    use jiff::Timestamp;
     use repopilot_domain::checkout::{CheckoutKind, CheckoutRecord, ScanResult};
     use repopilot_domain::identity::{CheckoutId, SharedGitDirId};
     use repopilot_domain::sync::{SyncState, WorkingTreeCounts};
@@ -138,7 +138,7 @@ mod tests {
             is_missing: false,
             is_favorite: false,
             is_hidden: false,
-            last_inspected_at: Utc::now(),
+            last_inspected_at: Timestamp::now(),
             unsupported_reason: None,
             linked_repo_id: None,
             last_remote_check_at: None,
@@ -159,7 +159,7 @@ mod tests {
             errors: Vec::new(),
             skipped_cycles: 0,
             canceled: false,
-            scanned_at: Utc::now(),
+            scanned_at: Timestamp::now(),
         };
 
         let mut merged = merge_scan_results(&existing, scanned, &prefs);
@@ -188,7 +188,7 @@ mod tests {
             errors: Vec::new(),
             skipped_cycles: 0,
             canceled: true,
-            scanned_at: Utc::now(),
+            scanned_at: Timestamp::now(),
         };
         let merged = merge_scan_results(&existing, canceled, &prefs);
         assert_eq!(merged.len(), 1);

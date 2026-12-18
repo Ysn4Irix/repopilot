@@ -1,24 +1,24 @@
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceFreshness {
-    pub last_attempt: Option<DateTime<Utc>>,
-    pub last_success: Option<DateTime<Utc>>,
+    pub last_attempt: Option<Timestamp>,
+    pub last_success: Option<Timestamp>,
     pub last_failed: bool,
     pub interval_seconds: i64,
 }
 
 /// Marks a source stale immediately after failure or after two missed scheduled intervals.
-pub fn is_stale(freshness: &SourceFreshness, now: DateTime<Utc>) -> bool {
+pub fn is_stale(freshness: &SourceFreshness, now: Timestamp) -> bool {
     if freshness.last_failed {
         return true;
     }
     let Some(last_ok) = freshness.last_success else {
         return true;
     };
-    let threshold = Duration::seconds(freshness.interval_seconds.saturating_mul(2));
-    now.signed_duration_since(last_ok) > threshold
+    let threshold = SignedDuration::from_secs(freshness.interval_seconds.saturating_mul(2));
+    now.duration_since(last_ok) > threshold
 }
 
 /// Reserves 20% of the observed hourly rate budget for interactive user actions.
@@ -33,17 +33,17 @@ mod tests {
 
     #[test]
     fn marks_stale_after_two_intervals_or_failure() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let fresh = SourceFreshness {
-            last_attempt: Some(now - Duration::minutes(4)),
-            last_success: Some(now - Duration::minutes(4)),
+            last_attempt: Some(now - SignedDuration::from_mins(4)),
+            last_success: Some(now - SignedDuration::from_mins(4)),
             last_failed: false,
             interval_seconds: 300,
         };
         assert!(!is_stale(&fresh, now));
 
         let overdue = SourceFreshness {
-            last_success: Some(now - Duration::minutes(11)),
+            last_success: Some(now - SignedDuration::from_mins(11)),
             ..fresh.clone()
         };
         assert!(is_stale(&overdue, now));

@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use repopilot_domain::activity::ActivityEvent;
 use repopilot_domain::checkout::{AppPreferences, ChangedFile, CheckoutRecord, ScanResult};
 use repopilot_domain::push::{OperationRecord, PushPlan};
@@ -22,7 +22,7 @@ pub enum PortError {
 }
 
 pub trait ClockPort: Send + Sync {
-    fn now_utc(&self) -> DateTime<Utc>;
+    fn now_utc(&self) -> Timestamp;
 }
 
 pub trait KeyringPort: Send + Sync {

@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{CheckoutId, RemoteTransport, RepoIdentity, SharedGitDirId};
@@ -52,7 +52,7 @@ pub struct CheckoutRecord {
     pub head_branch: Option<String>,
     pub head_oid: Option<String>,
     pub latest_commit_subject: Option<String>,
-    pub latest_commit_time: Option<DateTime<Utc>>,
+    pub latest_commit_time: Option<Timestamp>,
     pub upstream_ref: Option<String>,
     pub upstream_oid: Option<String>,
     pub active_operation: Option<String>,
@@ -62,12 +62,12 @@ pub struct CheckoutRecord {
     pub is_missing: bool,
     pub is_favorite: bool,
     pub is_hidden: bool,
-    pub last_inspected_at: DateTime<Utc>,
+    pub last_inspected_at: Timestamp,
     pub unsupported_reason: Option<String>,
     #[serde(default)]
     pub linked_repo_id: Option<RepoIdentity>,
     #[serde(default)]
-    pub last_remote_check_at: Option<DateTime<Utc>>,
+    pub last_remote_check_at: Option<Timestamp>,
     #[serde(default)]
     pub upstream_missing: bool,
     #[serde(default)]
@@ -134,7 +134,7 @@ pub struct ScanResult {
     pub errors: Vec<ScanError>,
     pub skipped_cycles: usize,
     pub canceled: bool,
-    pub scanned_at: DateTime<Utc>,
+    pub scanned_at: Timestamp,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -370,7 +370,7 @@ mod tests {
             is_missing: false,
             is_favorite: fav,
             is_hidden: false,
-            last_inspected_at: Utc::now(),
+            last_inspected_at: Timestamp::now(),
             unsupported_reason: None,
             linked_repo_id: None,
             last_remote_check_at: None,

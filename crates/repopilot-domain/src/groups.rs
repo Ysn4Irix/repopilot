@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_GROUP_NAME_LEN: usize = 64;
@@ -9,7 +9,7 @@ pub struct SavedGroup {
     pub name: String,
     pub checkout_ids: Vec<String>,
     pub repo_ids: Vec<u64>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 /// Validates and trims a saved group label before persisting.
@@ -51,7 +51,7 @@ mod tests {
             name: "Core APIs".to_owned(),
             checkout_ids: vec!["c:\\dev\\api".to_owned()],
             repo_ids: vec![42],
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         };
         assert!(group_matches_checkout(&group, "c:\\dev\\api", None));
         assert!(group_matches_checkout(&group, "c:\\other", Some(42)));

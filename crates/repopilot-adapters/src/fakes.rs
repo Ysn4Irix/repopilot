@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use repopilot_app::ports::{ClockPort, KeyringPort, PortError};
 use zeroize::Zeroizing;
 
@@ -9,16 +9,16 @@ use zeroize::Zeroizing;
 pub struct SystemClock;
 
 impl ClockPort for SystemClock {
-    fn now_utc(&self) -> DateTime<Utc> {
-        Utc::now()
+    fn now_utc(&self) -> Timestamp {
+        Timestamp::now()
     }
 }
 
 #[derive(Debug, Clone)]
-pub struct FixedClock(pub DateTime<Utc>);
+pub struct FixedClock(pub Timestamp);
 
 impl ClockPort for FixedClock {
-    fn now_utc(&self) -> DateTime<Utc> {
+    fn now_utc(&self) -> Timestamp {
         self.0
     }
 }

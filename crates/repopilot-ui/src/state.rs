@@ -1,4 +1,5 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use repopilot_domain::activity::ActivityKind;
 use repopilot_domain::checkout::{ChangedFileStatus, CheckoutKind, CheckoutRecord};
 use repopilot_domain::monitoring::{FailureCategory, GitHubRepoRecord, SourceSyncState};
@@ -210,8 +211,8 @@ pub fn format_changed_status(status: ChangedFileStatus) -> &'static str {
     }
 }
 
-pub fn format_age(now: DateTime<Utc>, then: DateTime<Utc>) -> String {
-    let secs = now.signed_duration_since(then).num_seconds().max(0);
+pub fn format_age(now: Timestamp, then: Timestamp) -> String {
+    let secs = now.duration_since(then).as_secs().max(0);
     if secs < 60 {
         "Just now".to_owned()
     } else if secs < 3600 {
@@ -219,6 +220,6 @@ pub fn format_age(now: DateTime<Utc>, then: DateTime<Utc>) -> String {
     } else if secs < 86_400 {
         format!("{} hr ago", secs / 3600)
     } else {
-        then.format("%Y-%m-%d").to_string()
+        TimeZone::UTC.to_datetime(then).date().to_string()
     }
 }

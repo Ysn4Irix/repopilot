@@ -3,8 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use chrono::{DateTime, TimeZone, Utc};
 use git2::{BranchType, Repository, RepositoryState, StatusOptions};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use repopilot_app::ports::{LocalScannerPort, PortError};
 use repopilot_domain::checkout::{
     ChangedFile, ChangedFileStatus, CheckoutKind, CheckoutRecord, ScanError, ScanResult,
@@ -86,7 +87,7 @@ impl LocalScannerPort for Git2LocalScanner {
             errors,
             skipped_cycles,
             canceled,
-            scanned_at: Utc::now(),
+            scanned_at: Timestamp::now(),
         }
     }
 
@@ -341,7 +342,7 @@ fn make_unsupported_record(path: &Path, kind: CheckoutKind, reason: String) -> C
         is_missing: false,
         is_favorite: false,
         is_hidden: false,
-        last_inspected_at: Utc::now(),
+        last_inspected_at: Timestamp::now(),
         unsupported_reason: Some(reason),
         linked_repo_id: None,
         last_remote_check_at: None,
@@ -391,7 +392,7 @@ pub fn inspect_checkout_path(path: &Path) -> Result<CheckoutRecord, PortError> {
             is_missing: false,
             is_favorite: false,
             is_hidden: false,
-            last_inspected_at: Utc::now(),
+            last_inspected_at: Timestamp::now(),
             unsupported_reason: Some(
                 "Bare repositories cannot be inspected for working-tree changes or published locally."
                     .to_owned(),
@@ -431,7 +432,7 @@ pub fn inspect_checkout_path(path: &Path) -> Result<CheckoutRecord, PortError> {
         if let Ok(commit) = head.peel_to_commit() {
             latest_commit_subject = commit.summary().ok().flatten().map(str::to_owned);
             let secs = commit.time().seconds();
-            latest_commit_time = Utc.timestamp_opt(secs, 0).single();
+            latest_commit_time = Timestamp::from_second(secs).ok();
         }
         let is_detached = repo.head_detached().unwrap_or(false);
         if is_detached {
@@ -509,7 +510,7 @@ pub fn inspect_checkout_path(path: &Path) -> Result<CheckoutRecord, PortError> {
         is_missing: false,
         is_favorite: false,
         is_hidden: false,
-        last_inspected_at: Utc::now(),
+        last_inspected_at: Timestamp::now(),
         unsupported_reason: None,
         linked_repo_id: None,
         last_remote_check_at: None,
@@ -625,10 +626,20 @@ fn clean_display_path(path: &Path) -> String {
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
 }
 
-pub fn format_commit_time_utc(dt: Option<DateTime<Utc>>) -> String {
+pub fn format_commit_time_utc(dt: Option<Timestamp>) -> String {
     dt.map_or_else(
         || "unknown".to_owned(),
-        |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
+        |t| {
+            let civil = TimeZone::UTC.to_datetime(t);
+            format!(
+                "{:04}-{:02}-{:02} {:02}:{:02} UTC",
+                civil.year(),
+                civil.month(),
+                civil.day(),
+                civil.hour(),
+                civil.minute()
+            )
+        },
     )
 }
 

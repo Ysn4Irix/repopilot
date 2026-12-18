@@ -145,7 +145,7 @@ impl BulkPushCoordinator {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use repopilot_domain::activity::ActivityEvent;
     use repopilot_domain::bulk::BulkPushItem;
     use repopilot_domain::identity::{CheckoutId, RepoIdentity};
@@ -154,9 +154,9 @@ mod tests {
     use super::*;
     use crate::ports::{PortError, PushPrecheckSnapshot, TransportPushResult};
 
-    struct FixedClock(DateTime<Utc>);
+    struct FixedClock(Timestamp);
     impl ClockPort for FixedClock {
-        fn now_utc(&self) -> DateTime<Utc> {
+        fn now_utc(&self) -> Timestamp {
             self.0
         }
     }
@@ -224,7 +224,7 @@ mod tests {
             expected_old_remote_oid: format!("old-{id}"),
             outgoing_commit_count: 1,
             excluded_dirty_files: 0,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         });
         BulkPushItem {
             checkout_id: id.to_owned(),
@@ -248,7 +248,7 @@ mod tests {
         // PRD section 8 acceptance example:
         // 5 checkouts: 2 succeed, 1 diverged (blocked/skipped pre-send), 1 rejected by policy,
         // 1 changed after review (skipped pre-send) -> exactly 3 write attempts contact the server.
-        let now = Utc::now();
+        let now = Timestamp::now();
         let writes = Arc::new(Mutex::new(0));
         let mut coord = BulkPushCoordinator::new();
         coord.register_batch(BulkBatchRecord {
@@ -316,7 +316,7 @@ mod tests {
 
     #[test]
     fn t16_bulk_duplicate_stop_and_pause_on_unknown() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let writes = Arc::new(Mutex::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let mut coord = BulkPushCoordinator::new();

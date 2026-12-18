@@ -140,16 +140,16 @@ fn detect_plan_drift(plan: &PushPlan, live: &crate::ports::PushPrecheckSnapshot)
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use repopilot_domain::activity::ActivityEvent;
     use repopilot_domain::identity::{CheckoutId, RepoIdentity};
 
     use super::*;
     use crate::ports::{PortError, PushPrecheckSnapshot, TransportPushResult};
 
-    struct FixedClock(DateTime<Utc>);
+    struct FixedClock(Timestamp);
     impl ClockPort for FixedClock {
-        fn now_utc(&self) -> DateTime<Utc> {
+        fn now_utc(&self) -> Timestamp {
             self.0
         }
     }
@@ -193,7 +193,7 @@ mod tests {
         }
     }
 
-    fn sample_plan(now: DateTime<Utc>) -> PushPlan {
+    fn sample_plan(now: Timestamp) -> PushPlan {
         PushPlan {
             preview_id: "prev-1".to_owned(),
             connection_id: "conn-1".to_owned(),
@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     fn consumes_preview_once_and_verifies_remote() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut coord = PushCoordinator::new();
         coord.register_preview(sample_plan(now));
         let ops = Arc::new(Mutex::new(Vec::new()));
@@ -263,7 +263,7 @@ mod tests {
 
     #[test]
     fn drift_blocks_sending() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut coord = PushCoordinator::new();
         coord.register_preview(sample_plan(now));
         let sends = Arc::new(Mutex::new(0));

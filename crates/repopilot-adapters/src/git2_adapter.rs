@@ -3,11 +3,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use chrono::{TimeZone, Utc};
 use git2::{
     AutotagOption, Cred, DiffFormat, DiffOptions, Direction, FetchOptions, FetchPrune, Oid,
     PushOptions, RemoteCallbacks, RemoteRedirect, Repository, RepositoryState, Sort, StatusOptions,
 };
+use jiff::Timestamp;
 use repopilot_app::ports::{PortError, TransportPushResult};
 use repopilot_domain::identity::{RemoteTransport, normalize_github_remote};
 use repopilot_domain::push::{OutgoingCommit, PushChangedFile, PushFileDiff};
@@ -614,10 +614,8 @@ pub fn collect_push_preview_details(
         let short_oid = oid_str.chars().take(7).collect();
         let subject = commit.summary().ok().flatten().unwrap_or("").to_owned();
         let author = commit.author().name().unwrap_or("unknown").to_owned();
-        let committed_at = Utc
-            .timestamp_opt(commit.time().seconds(), 0)
-            .single()
-            .unwrap_or_else(Utc::now);
+        let committed_at =
+            Timestamp::from_second(commit.time().seconds()).unwrap_or_else(|_| Timestamp::now());
         commits.push(OutgoingCommit {
             oid: oid_str,
             short_oid,

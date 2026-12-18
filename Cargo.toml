@@ -32,7 +32,7 @@ repopilot-adapters = { path = "crates/repopilot-adapters" }
 repopilot-ui = { path = "crates/repopilot-ui" }
 
 anyhow = "1.0.105"
-chrono = { version = "0.4.46", features = ["serde"] }
+jiff = { version = "1.1.1", default-features = false, features = ["std", "serde"] }
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "system_fonts"] }
 egui = "0.38.1"
 egui_extras = { version = "0.38.1", default-features = false }
@@ -49,6 +49,5 @@ tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net"] }
 tracing = "0.1.45"
-tracing-subscriber = { version = "0.3.24", features = ["fmt", "env-filter"] }
 url = "2.5.9"
 zeroize = { version = "1.9.2", features = ["derive"] }

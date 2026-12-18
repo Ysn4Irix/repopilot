@@ -2,8 +2,8 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use chrono::{Duration as ChronoDuration, Utc};
 use git2::{Repository, Signature};
+use jiff::{SignedDuration, Timestamp};
 use repopilot_adapters::redb_store::RedbStore;
 use repopilot_adapters::scanner::inspect_checkout_path;
 use repopilot_adapters::watcher::LocalCheckoutWatcher;
@@ -34,7 +34,7 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 fn t14_benchmark_profile_and_integrity() {
     let tmp = tempdir().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
     let db_path = tmp.path().join("t14-cache.redb");
-    let now = Utc::now();
+    let now = Timestamp::now();
 
     let repos: Vec<GitHubRepoRecord> = (0..500u64)
         .map(|i| GitHubRepoRecord {
@@ -54,7 +54,7 @@ fn t14_benchmark_profile_and_integrity() {
             last_etag: Some(format!("\"etag-{i}\"")),
             latest_commit_oid: Some(format!("{i:040x}")),
             latest_commit_subject: Some(format!("chore: update service {i}")),
-            latest_commit_time: Some(now - ChronoDuration::minutes(i as i64)),
+            latest_commit_time: Some(now - SignedDuration::from_mins(i as i64)),
             latest_tag_name: if i % 5 == 0 {
                 Some(format!("v1.{}.0", i % 20))
             } else {
@@ -93,7 +93,7 @@ fn t14_benchmark_profile_and_integrity() {
                 head_branch: Some("main".to_owned()),
                 head_oid: Some(format!("{i:040x}")),
                 latest_commit_subject: Some(format!("feat: work on {i}")),
-                latest_commit_time: Some(now - ChronoDuration::minutes(i as i64)),
+                latest_commit_time: Some(now - SignedDuration::from_mins(i as i64)),
                 upstream_ref: Some("refs/remotes/origin/main".to_owned()),
                 upstream_oid: Some(format!("{:040x}", i + 1000)),
                 active_operation: None,
@@ -108,7 +108,7 @@ fn t14_benchmark_profile_and_integrity() {
                 is_missing: false,
                 is_favorite: i % 4 == 0,
                 is_hidden: i % 20 == 0,
-                last_inspected_at: now - ChronoDuration::seconds((i * 10) as i64),
+                last_inspected_at: now - SignedDuration::from_secs((i * 10) as i64),
                 unsupported_reason: None,
                 linked_repo_id: Some(RepoIdentity::github_com(i + 1)),
                 last_remote_check_at: Some(now),
@@ -134,7 +134,7 @@ fn t14_benchmark_profile_and_integrity() {
             },
             prior_target: Some(format!("{i:040x}")),
             current_target: Some(format!("{:040x}", i + 1)),
-            observed_at: now - ChronoDuration::seconds(i as i64),
+            observed_at: now - SignedDuration::from_secs(i as i64),
             read: i % 3 == 0,
         })
         .collect();

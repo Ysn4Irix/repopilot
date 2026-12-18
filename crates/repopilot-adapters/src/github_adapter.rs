@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use repopilot_app::ports::PortError;
 use repopilot_domain::activity::{TagEntry, TagSnapshot};
 use repopilot_domain::identity::RepoIdentity;
@@ -416,7 +416,7 @@ impl GitHubRestAdapter {
                             is_fork: item.fork,
                             monitored: true,
                             is_favorite: false,
-                            last_checked_at: Some(Utc::now()),
+                            last_checked_at: Some(Timestamp::now()),
                             last_error: None,
                             last_etag: None,
                             latest_commit_oid: None,
@@ -519,8 +519,8 @@ impl GitHubRestAdapter {
                                 item.commit.author.as_ref().and_then(|a| a.date.as_deref())
                             });
                         let committed_at = date_raw
-                            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                            .map_or_else(Utc::now, |dt| dt.with_timezone(&Utc));
+                            .and_then(|s| s.parse::<Timestamp>().ok())
+                            .unwrap_or_else(Timestamp::now);
                         CommitSummary {
                             repo: RepoIdentity::github_com(repo_id),
                             oid: item.sha,
@@ -608,7 +608,7 @@ impl GitHubRestAdapter {
         Ok(TagSnapshotOutcome {
             snapshot: TagSnapshot {
                 generation,
-                observed_at: Utc::now(),
+                observed_at: Timestamp::now(),
                 tags,
             },
             complete,
