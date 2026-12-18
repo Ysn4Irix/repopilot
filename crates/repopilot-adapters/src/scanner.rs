@@ -853,4 +853,47 @@ mod tests {
             "https://github.com/acme/api.git"
         );
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn t02_skips_real_ntfs_junction_cycle_without_looping() {
+        let Ok(root) = tempdir() else {
+            panic!("tempdir failed");
+        };
+        let repo_dir = root.path().join("alpha");
+        let junction_dir = root.path().join("loop-back");
+        assert!(fs::create_dir_all(&repo_dir).is_ok());
+        let _ = init_and_commit(&repo_dir, "a.txt", "1", "init");
+
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &junction_dir.to_string_lossy(),
+                &root.path().to_string_lossy(),
+            ])
+            .status();
+        let Ok(exit) = status else {
+            panic!("mklink /J failed to spawn");
+        };
+        assert!(exit.success(), "mklink /J exited with {exit}");
+
+        let scanner = Git2LocalScanner::new();
+        let cancel = AtomicBool::new(false);
+        let result = scanner.scan_roots(&[root.path().to_string_lossy().to_string()], &[], &cancel);
+
+        // Remove junction explicitly before tempdir cleanup runs.
+        let _ = std::process::Command::new("cmd")
+            .args(["/c", "rmdir", &junction_dir.to_string_lossy()])
+            .status();
+
+        assert!(!result.canceled);
+        assert_eq!(result.checkouts.len(), 1, "got: {:?}", result.checkouts);
+        assert!(
+            result.skipped_cycles >= 1,
+            "expected junction cycle skip, got {}",
+            result.skipped_cycles
+        );
+    }
 }

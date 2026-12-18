@@ -1233,4 +1233,32 @@ mod tests {
         assert!(!diff.truncated);
         assert!(diff.text.contains("+line2"));
     }
+
+    #[tokio::test]
+    #[ignore = "requires outbound internet access to self-signed.badssl.com"]
+    async fn sec03_winhttp_and_reqwest_reject_invalid_tls_cert() {
+        let reqwest_res = preflight_no_redirect("https://self-signed.badssl.com", None).await;
+        println!("REQWEST_BADSSL={reqwest_res:?}");
+        assert!(
+            reqwest_res.is_err(),
+            "reqwest must reject self-signed TLS certificate"
+        );
+
+        let Ok(tmp) = tempdir() else {
+            panic!("tempdir failed");
+        };
+        let _ = Repository::init(tmp.path());
+        let winhttp_res = fetch_comparison_ref(
+            tmp.path(),
+            "https://self-signed.badssl.com/repo.git",
+            "main",
+            "origin",
+            None,
+        );
+        println!("WINHTTP_BADSSL={winhttp_res:?}");
+        assert!(
+            winhttp_res.is_err(),
+            "libgit2 WinHTTP must reject self-signed TLS certificate"
+        );
+    }
 }
