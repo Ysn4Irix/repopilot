@@ -2,6 +2,11 @@
 
 All notable changes to RepoPilot are documented in this file. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-18
+
+### Added
+- **Windows executable icon resource:** Added `crates/repopilot-desktop/repopilot.rc` and zero-dependency `build.rs` to embed `assets/repopilot-icon.ico` into the PE `.rsrc` section on Windows (`windres` on GNU, `rc.exe` via `PATH` or Windows Kits 10 on MSVC).
+
 ## [1.2.0] - 2026-12-18
 
 ### Added
